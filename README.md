@@ -6,8 +6,8 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 
 ## Status
 
-- Stable release: CamStudio 3.0, released March 8, 2025
-- Current preview: CamStudio 3.1 beta, covering work added between February 17 and March 8, 2026
+- Current release: CamStudio 3.2.0, November 2026 — first public source release
+- Previous: CamStudio 3.1 beta (March 2026); CamStudio 3.0 (March 2025)
 - Supported platforms: Windows 10 version 1903 or later, and Windows 11
 - Architecture: 64-bit
 - Website: https://camstudio.org
@@ -38,8 +38,8 @@ Use the same hotkey again to stop the recording.
 
 ## Quick Start
 
-1. Download the latest build from https://camstudio.org or from GitHub Releases once this repository is public.
-2. Launch `CamStudio-x64.exe`. The current V3 builds are distributed as a portable executable.
+1. Download the latest build from https://camstudio.org or from this repository's Releases page.
+2. Launch `camstudio-x64.exe`. V3 builds are distributed as a portable executable.
 3. Choose your output folder, capture mode, video codec, and audio settings.
 4. Start recording with one of the default hotkeys.
 5. Press the same hotkey again to stop. CamStudio saves the recording as an MP4 file.
@@ -54,7 +54,7 @@ Use the same hotkey again to stop the recording.
 - March 8, 2025: "wcap" public domain screen recorder now forms the foundations of CamStudio 3.0 with a complete rebuild based on the Windows Graphics Capture API.
 - 2026: the 3.1 cycle focuses on recording controls, audio routing, reliability, diagnostics, and general polish.
 
-## What's Coming in 3.1
+## What's New in 3.1
 
 - Pause and resume recording with a dedicated hotkey
 - Delayed-start recording with an on-screen countdown
@@ -67,7 +67,9 @@ Use the same hotkey again to stop the recording.
 - Built-in manual update checks and stronger diagnostic logging
 - Better stop/finalize behavior under load, including browser-heavy recording scenarios
 
-Current 3.1 beta note: combined microphone plus system audio is much better than before, but some hardware combinations can still produce mild single-track crackle (WIP)
+Known issue: combined microphone plus system audio is much better than in earlier
+builds, but some hardware combinations can still produce mild single-track
+crackle.
 
 ## System Requirements
 
@@ -86,7 +88,23 @@ Notes:
 
 ## Building From Source
 
-The public V3 source tree and repeatable build instructions are still being prepared. When this repository is opened for development, this section should document the exact toolchain, dependencies, and release steps used to build CamStudio for Windows.
+Requires Visual Studio 2019 or newer with the **Desktop development with C++**
+workload, which provides `cl.exe`, `rc.exe` and `fxc.exe` (Windows SDK).
+
+```
+build.cmd            :: release, host architecture
+build.cmd x64        :: release, x64
+build.cmd arm64      :: release, arm64
+build.cmd debug      :: debug, /Od /Z7 plus AddressSanitizer on x64
+```
+
+Output is `camstudio-x64.exe` or `camstudio-arm64.exe` in the repository root.
+`build.cmd` locates Visual Studio with `vswhere` and compiles the HLSL shaders
+into `shaders/*.h` on every build, so those headers are generated, not tracked.
+
+There is no external dependency beyond the Windows SDK and the Visual C++
+runtime. The project is a single translation unit: `camstudio.c` includes the
+module headers.
 
 ## Contributing
 
@@ -108,4 +126,11 @@ Bug reports, testing feedback, and patches are welcome. If you open an issue, in
 
 ## License
 
-Although the original wcap software CamStudio V3 is based on was released under "Unlicense" I will have to release V3 onwards under the GNU Public License (as previous versions) because CamStudio's copyright is held with Rendersoft, so I don't have the 'power' to change it.
+Although the wcap capture engine that CamStudio V3 is built on was released into
+the public domain under the Unlicense, the CamStudio-specific code in this
+repository is released under the GNU General Public License version 2 or later,
+matching earlier CamStudio releases. The public-domain portions remain public
+domain and are not restricted by that licence.
+
+See `LICENSE` (GPL v2), `LICENSE-wcap` (public-domain engine) and `NOTICE`
+(name history, licence scope and affiliation disclaimers).
