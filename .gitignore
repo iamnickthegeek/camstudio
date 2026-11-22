@@ -1,0 +1,22 @@
+.vs
+*.ini
+*.exe
+*.pdb
+*.lib
+*.exp
+*.obj
+*.res
+*.ilk
+shaders
+BIN/
+
+# runtime artifacts written by the app next to the exe / to the output folder
+camstudio-runtrace.txt
+*.diag.txt
+
+# Local release/process notes and AI-assisted working documents, not intended for GitHub
+CAMSTUDIO3_PUBLISH_CHECKLIST.md
+LEGACY_WCAP_GREP_REPORT.txt
+MIC_AUDIO_BUGFIX_HISTORY.md
+INTENTIONAL_LEGACY_REFERENCES_AUDIT.md
+IMPLEMENTATION_PLAN.md

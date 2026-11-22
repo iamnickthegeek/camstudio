@@ -1,0 +1,59 @@
+CamStudio - NOTICE
+==================
+
+Names and historical code
+-------------------------
+
+CamStudio is the name of a screen recorder. Versions 1 and 2.0 were published by
+Rendersoft Software; version 2.0 was released as open source and version 2.1 was
+not.
+
+Versions 2.5, 2.6 and 2.7 were released as open source from camstudio.org,
+developed by paid programmers.
+
+The CamStudio name originates with Rendersoft Software. This project claims no
+ownership of that name. It has been used continuously at camstudio.org since
+2005.
+
+No code from CamStudio versions 1 or 2 is present in this repository. The source
+of versions 2.5 to 2.7 is not available to this project.
+
+What this repository contains
+-----------------------------
+
+The capture engine is derived from wcap by Mārtiņš Možeiko, released into the
+public domain. See LICENSE-wcap. Those portions remain public domain and are not
+restricted by the licence below.
+
+Version 3 and later features, and the CamStudio-specific user interface, were
+initiated by Nick Smith and developed with AI assistant tooling.
+
+Licence
+-------
+
+The CamStudio-specific code in this repository is free software: you can
+redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 2 of the
+License, or (at your option) any later version.
+
+It is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY;
+without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR
+PURPOSE. See the GNU General Public License in LICENSE for more details.
+
+Not affiliated
+--------------
+
+This project is not affiliated with, endorsed by, or sponsored by:
+
+  * Rendersoft Software, publisher of CamStudio versions 1 and 2;
+  * TechSmith Corporation, maker of Camtasia;
+  * Adobe Inc., maker of Adobe Captivate, or its predecessor Macromedia.
+
+"Camtasia" is a trademark of TechSmith Corporation. "Adobe" and "Captivate" are
+trademarks of Adobe Inc. All other trademarks belong to their respective owners.
+
+Third-party components
+----------------------
+
+None beyond the Windows SDK and the Visual C++ runtime. The program links only
+against operating-system libraries.

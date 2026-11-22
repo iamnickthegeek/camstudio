@@ -1,0 +1,179 @@
+Changelog
+=========
+
+##### 2026.11.22
+ * version 3.2.0: first public source release; supersedes the 3.1 Beta pre-release
+ * licence changed to GNU GPL v2 or later; the wcap-derived engine remains public domain under `LICENSE-wcap`
+ * add `NOTICE` covering name history, licence scope and affiliation disclaimers
+ * add `VERSIONINFO` resource so the binary reports its own version, product and licence
+ * rewrite the About disclaimer: correct 2.x release history, remove unsupported copyright claim
+ * manifest: `requestedExecutionLevel asInvoker`, `longPathAware`, `supportedOS` for Windows 10/11
+ * fix `CAMSTUDIO_GIT_INFO`, which never appended the commit hash to the settings title
+ * add a bounds check on the hand-built About dialog template
+ * replace the inherited wcap CI workflow with a build-only x64/arm64 matrix
+
+##### 2026.03.08
+ * harden post-decoupling audio capture behavior across all source combinations: microphone only, application-local/system audio only, both, or none
+ * fix Chrome/YouTube recording hangs by moving periodic encoder maintenance off the UI thread, narrowing video-lock scope, tracking real in-flight video encoder work, and waiting for that work explicitly during stop/finalize
+ * improve hotkey stop reliability under heavy capture load by posting stop asynchronously and quiescing background audio/video encode requests before shutdown waits
+ * add persistent capture diagnostics: source-selection fields in `*.diag.txt` plus stop/run trace files for shutdown-stage analysis
+ * fix initial WASAPI device-timestamp sanity check to compare timestamps in the correct timebase
+ * reduce mixed-track clipping by applying headroom when summing microphone and system/application audio
+ * bound live audio backpressure/drain waits so Media Foundation `MF_E_NOTACCEPTING` cannot wedge shutdown indefinitely
+ * reduce video-maintenance interference during active playback by backing off `Encoder_Update()` unless capture has actually gone stale
+ * improve single-track mixed audio handling by polling audio more frequently, widening mic/system alignment tolerance, preserving pending mixed audio across retries, and only advancing mixed output timestamps after accepted submits
+ * verify clean finalize for microphone-only and application-local/system-only capture under Chrome/YouTube playback; single-track mixed mic+system capture is improved but may still show mild residual crackle on some wired headset/microphone setups
+
+##### 2026.02.22
+ * begin staged rebrand from `wcap/wcap2` to `CamStudio` in user-facing branding text
+ * rename build output artifact from `wcap-<arch>.exe` to `camstudio-<arch>.exe`
+ * add INI filename migration fallback: when `camstudio-<arch>.ini` is missing, load legacy `wcap-<arch>.ini` and save forward to the new filename
+ * align icon resource asset naming to CamStudio (`app.ico`, `record.ico`, `pause.ico`) and update `wcap.rc` references
+ * mechanically rename source/header/resource files from `wcap*` to `camstudio*` and update include/build references (no logic changes)
+ * rename internal window messages from `WM_WCAP_*` to `WM_CAMSTUDIO_*` and change the window class string to `camstudio_window_class`
+ * rename macro family from `WCAP_*` to `CAMSTUDIO_*` across compile flags, constants, and call sites
+ * switch INI section writes to `[camstudio]` and add legacy fallback reads from `[wcap]` for one-release migration compatibility
+ * run legacy-name cleanup sweep: rename remaining non-migration internal identifiers (`CMD_CAMSTUDIO`, `ID_ABOUT_ORIGINAL_LINK`) and keep only intentional `wcap` attribution/migration references
+ * complete final rebrand validation pass for release readiness: startup, settings save/load, update-check link responsiveness, and monitor/window/region hotkey paths
+ * preserve selected historical `wcap` references in docs for migration/history context
+ * add manual `Check For Updates` hyperlink in Settings (under Shortcuts) instead of adding a new bottom-row button
+ * implement async update metadata fetch from `https://camstudio.org/latest.txt` using WinHTTP (non-blocking Settings UI)
+ * add update metadata parser (`version`, `description`, `url`) with HTTPS/size/timeout validation and graceful error handling
+ * add update-available modal dialog with `View Update` and `Close` actions
+ * centralize app version string constant and reuse it in both config-title/about display and update comparison logic
+ * add `winhttp` linkage for built-in update checks without external dependencies
+ * decouple microphone and system audio capture so recording can run in any combination: system only, microphone only, both, or none
+ * extend one-shot CLI audio controls with `--system-audio on|off` and `--mic on|off`; keep legacy `--audio on|off` as a compatibility alias for system audio
+
+##### 2026.02.20
+ * add output-folder write preflight before recording starts (create/delete probe file)
+ * show clearer startup message when output folder is not writable, including OneDrive/Controlled Folder Access guidance
+
+##### 2026.02.19
+ * add delayed-start settings controls in the main Settings dialog for `StartDelaySec` and `ShowStartCountdownOverlay`
+ * add centered on-screen delayed-start countdown overlay (large numeric timer on target monitor) while preserving tray countdown text
+ * increase top-row settings layout height to keep label/control spacing aligned after adding delayed-start controls
+
+##### 2026.02.18
+ * finalize release version as CamStudio `3.1`
+ * add CLI one-shot capture mode with args: `--mode`, `--duration`, `--output`, `--audio`, `--minimize`
+ * add CLI exit codes for invalid arguments and start failures
+ * add `LastPreset` config key and settings quality presets (`Performance`, `Balanced`, `Quality`)
+ * apply preset values to existing video controls (width, height, framerate, bitrate) without new runtime paths
+ * fix output-path error dialog to show full path (wide-string formatting fix)
+ * add output-folder preflight that creates missing directories when possible before recording starts
+ * fix mic-mix instability by enforcing monotonic encoded audio timestamps
+ * prevent encoder sample-pool deadlock if `WriteSample` fails under release assertions
+ * tune realtime audio drain budget to reduce choppy mic/system-audio output
+ * fix mixed-audio timing math to use QPC frequency (instead of MF 100ns units)
+ * move audio input buffering to owned MF memory buffers so live audio drain can run non-blocking
+ * fix `WM_CLOSE` handling so one-shot/automated runs exit cleanly
+ * improve hotkey conflict diagnostics by listing which shortcut registrations failed
+ * avoid MF audio backpressure busy-loop (`MF_E_NOTACCEPTING`) by draining once and retrying
+ * move live audio encode work off the UI timer thread to prevent video timer starvation/freeze
+ * keep video timeline advancing during no-frame periods by writing duplicate last-frame samples
+ * stabilize mixed-audio playback by using a continuous output timeline instead of per-device timestamp jumps
+ * run frame capture callback on background dispatcher thread so UI timers/hotkeys stay responsive under load
+ * add wall-clock limit-length fallback in video timer so timed recordings/CLI `--duration` still stop during frame stalls
+ * synchronize frame/timer encoder access with a dedicated video encode lock to prevent cross-thread races
+ * improve no-frame fill behavior by waiting briefly for reusable video samples before declaring a drop/tick
+ * increase realtime audio drain budget and double WASAPI ring-buffer headroom to reduce mic/system audio dropouts
+ * fix one-shot timed capture hangs caused by UI starvation during heavy capture periods
+
+##### 2026.02.17
+ * add Donate entry in tray right-click menu
+ * add Donate button in Settings dialog
+ * add modal Donate dialog with selectable crypto options and copy-to-clipboard action
+ * refresh About dialog with corrected original wcap author credits, project links, updated copyright notice text, and more proportionate sizing
+ * fix runtime About dialog template creation failure when long UTF-8 text exceeds static conversion buffer
+ * fix About dialog hyperlink text scaling by deriving link font from dialog font metrics instead of a hardcoded pixel height
+ * polish About dialog text layout by tightening spacing and centering the split credit lines
+ * reflow About dialog credit/footer content into stacked centered lines (`Based on` -> wcap URL -> author line, plus separate Nick Smith name + URL) to prevent cramped/overlapped text
+ * add pause/resume recording hotkey (default Ctrl+Shift+P, configurable)
+ * add Pause / Resume shortcut control to settings
+ * keep recording timeline continuous when pausing and resuming
+ * show PAUSED state in tray title while recording is paused
+ * wire microphone device selection in settings and persist selected device id
+ * add microphone gain control application during recording (0-200%)
+ * clamp configured microphone volume to safe range
+ * default to single mixed audio track (system + microphone) for better playback/editor compatibility
+ * keep dual-track audio output behind compile-time switch (`WCAP_ENABLE_DUAL_TRACK`) and config key (`AudioMixMode`)
+ * align microphone capture format to system audio format for reliable real-time mixing
+ * write recordings to `*.tmp.mp4` and atomically finalize to reduce overwrite/corruption risk
+ * ensure unique output names even for multiple starts in the same second
+ * add free-space startup guard via `EnableDiskGuard` and `MinFreeSpaceMB` config keys
+ * add adaptive capture governor to reduce sustained frame drops by lowering effective FPS
+ * add adaptive floor config keys: `EnableAdaptiveGovernor`, `MinAdaptiveFps`, `MinAdaptiveBitrateKbps`
+ * show current adaptive FPS in tray stats while recording
+ * add delayed capture start countdown via `StartDelaySec` (`0..5` seconds)
+ * allow canceling pending delayed start by pressing a capture hotkey again
+ * show delayed start countdown in tray title
+
+##### 2024.10.18
+ * add native arm64 Windows support
+ * add AV1 codec for encoding - 8-bit and 10-bit main profile
+
+##### 2024.09.15
+ * record application local audio for window capture (Windows 10 "20H1" and up)
+ * allow to disable yellow capture border indicator (Windows 11)
+ * allow to disable rounded window corners for window capture (Windows 11)
+ * resize performance improvements when limiting max width/height
+ * option to do gamma correct resize
+ * option to improve RGB to YUV color conversion
+ * hardcode keyboard shorcut names, GetKeyNameText does not work for all keys
+ * raised default size limit from 8MB to 25MB
+ * renamed "capture rectangle" to "capture region" in config UI
+ * bunch of code cleanup, now doing single-TU build
+
+##### 2023.09.21
+ * predefined region capture sizes
+
+##### 2023.09.16
+ * check that WASAPI device timestamps are usable, otherwise fall back to stream position
+
+##### 2022.11.06
+ * remove notifications on start & stop of capture
+ * remove Windows 10 version check on startup, code always assumes Windows 10
+ * support for 10-bit HEVC encoding
+
+##### 2021.12.21
+ * allow to choose integrated vs discrete GPU to use for encoding
+ * keep proper encoded video stream time when no new frames are captured
+
+##### 2021.12.18
+ * fixed wrong audio timestamps when encoding audio
+ * fixed wrong d3d11 calls to copy texture when size is odd
+ * fixed hanging when encoding audio & video with too many dropped frames
+
+##### 2021.12.08
+ * fixed compute shaders to work on older D3D11 hardware
+
+##### 2021.12.05
+ * allow to selected limited vs full range for YUV conversion
+
+##### 2021.12.04
+ * improved resizing and YUV conversion quality
+ * improved performance for drawing background for rectangle selection
+ * fix crash when child window is in foreground for window capture
+
+##### 2021.10.17
+ * allow to configure keyboad shortcuts
+
+##### 2021.10.04
+ * option to encode video with HEVC codec
+ * option to encode audio with FLAC codec
+ * allow limit file length or size
+ * allow to choose output folder location
+ * customize audio codec channels & samplerate
+
+##### 2021.09.25
+ * allow to capture fixed position rectangle area on screen
+ * prevent config dialog to be open multiple times
+
+##### 2021.09.20
+ * added WASAPI loopback recording
+ * audio is encoded using AAC codec
+ * fix crash when capturing toolbar window
+
+##### 2021.09.19
+ * initial release

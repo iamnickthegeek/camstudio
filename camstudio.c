@@ -1,0 +1,3646 @@
+#include "camstudio.h"
+#include "camstudio_config.h"
+#include "camstudio_audio_capture.h"
+#include "camstudio_screen_capture.h"
+#include "camstudio_encoder.h"
+
+#include <dxgi1_6.h>
+#include <d3d11.h>
+#include <dwmapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shellapi.h>
+#include <windowsx.h>
+#include <stdlib.h>
+
+#pragma comment (lib, "ntdll")
+#pragma comment (lib, "kernel32")
+#pragma comment (lib, "user32")
+#pragma comment (lib, "gdi32")
+#pragma comment (lib, "msimg32")
+#pragma comment (lib, "dxgi")
+#pragma comment (lib, "d3dcompiler")
+#pragma comment (lib, "d3d11")
+#pragma comment (lib, "dwmapi")
+#pragma comment (lib, "shell32")
+#pragma comment (lib, "shlwapi")
+#pragma comment (lib, "mfplat")
+#pragma comment (lib, "mfuuid")
+#pragma comment (lib, "mfreadwrite")
+#pragma comment (lib, "evr")
+#pragma comment (lib, "strmiids")
+#pragma comment (lib, "ksuser")
+#pragma comment (lib, "mmdevapi")
+#pragma comment (lib, "ole32")
+#pragma comment (lib, "wmcodecdspuuid")
+#pragma comment (lib, "avrt")
+#pragma comment (lib, "uxtheme")
+#pragma comment (lib, "OneCore")
+#pragma comment (lib, "CoreMessaging")
+#pragma comment (lib, "winhttp")
+
+#if defined(_M_AMD64)
+// this is needed to be able to use Nvidia Media Foundation encoders on Optimus systems
+__declspec(dllexport) DWORD NvOptimusEnablement = 1;
+#endif
+
+#define WM_CAMSTUDIO_ALREADY_RUNNING (WM_USER+1)
+#define WM_CAMSTUDIO_STOP_CAPTURE    (WM_USER+2)
+#define WM_CAMSTUDIO_TRAY_TITLE      (WM_USER+3)
+#define WM_CAMSTUDIO_COMMAND         (WM_USER+4)
+
+#define CAMSTUDIO_AUDIO_CAPTURE_TIMER    1
+#define CAMSTUDIO_AUDIO_CAPTURE_INTERVAL 50 // msec
+
+#define CAMSTUDIO_VIDEO_UPDATE_TIMER     2
+#define CAMSTUDIO_VIDEO_UPDATE_INTERVAL  100 // msec
+
+#define CAMSTUDIO_START_DELAY_TIMER      3
+#define CAMSTUDIO_START_DELAY_INTERVAL   1000 // msec
+
+#define CMD_CAMSTUDIO     1
+#define CMD_QUIT     2
+#define CMD_SETTINGS 3
+#define CMD_DONATE   4
+
+#define HOT_RECORD_WINDOW  1
+#define HOT_RECORD_MONITOR 2
+#define HOT_RECORD_REGION  3
+#define HOT_RECORD_PAUSE   4
+
+#define CAMSTUDIO_RESIZE_NONE 0
+#define CAMSTUDIO_RESIZE_TL   1
+#define CAMSTUDIO_RESIZE_T    2
+#define CAMSTUDIO_RESIZE_TR   3
+#define CAMSTUDIO_RESIZE_L    4
+#define CAMSTUDIO_RESIZE_M    5
+#define CAMSTUDIO_RESIZE_R    6
+#define CAMSTUDIO_RESIZE_BL   7
+#define CAMSTUDIO_RESIZE_B    8
+#define CAMSTUDIO_RESIZE_BR   9
+
+#define CAMSTUDIO_UI_FONT      L"Segoe UI"
+#define CAMSTUDIO_UI_FONT_SIZE 16
+
+#define CAMSTUDIO_RECT_BORDER 2
+
+// constants
+static WCHAR gConfigPath[MAX_PATH];
+static LARGE_INTEGER gTickFreq;
+static HICON gIcon1;
+static HICON gIcon2;
+static HICON gIconPaused;
+static UINT WM_TASKBARCREATED;
+static HCURSOR gCursorArrow;
+static HCURSOR gCursorClick;
+static HCURSOR gCursorResize[10];
+static HFONT gFont;
+static HFONT gFontBold;
+
+// recording state
+static BOOL gRecordingStarted;
+static BOOL gRecording;
+static BOOL gRecordingPaused;
+static DWORD gRecordingLimitFramerate;
+static DWORD gRecordingDroppedFrames;
+static UINT64 gRecordingLastFrame;
+static UINT64 gRecordingNextEncode;
+static UINT64 gRecordingNextTooltip;
+static UINT64 gRecordingStartTime;
+static UINT64 gRecordingPauseStartTime;
+static UINT64 gRecordingPausedTime;
+static DWORD gRecordingAdaptiveFramerate;
+static DWORD gRecordingAdaptiveMinFramerate;
+static DWORD gRecordingAdaptiveMaxFramerate;
+static UINT64 gRecordingAdaptiveWindowStart;
+static DWORD gRecordingAdaptiveWindowFrames;
+static DWORD gRecordingAdaptiveWindowDrops;
+static EXECUTION_STATE gRecordingState;
+static WCHAR gRecordingPath[MAX_PATH];
+static WCHAR gRecordingTempPath[MAX_PATH];
+static BYTE* gAudioMixBuffer;
+static UINT32 gAudioMixBufferSize;
+static UINT64 gAudioOutputTime;
+static UINT64 gAudioOutputRemainder;
+static DWORD gPendingCaptureHotkey;
+static DWORD gStartDelayRemaining;
+static BOOL gStartDelayOverlayVisible;
+static HANDLE gAudioEncodeThread;
+static HANDLE gAudioEncodeEvent;
+static CRITICAL_SECTION gAudioEncodeLock;
+static CRITICAL_SECTION gVideoEncodeLock;
+static CRITICAL_SECTION gEncoderLock;
+static volatile LONG gVideoEncoderBusyCount;
+static volatile LONG gVideoFrameEncodeBusyCount;
+static volatile LONG gVideoUpdateEncodeBusyCount;
+static HANDLE gVideoUpdateThread;
+static HANDLE gVideoUpdateEvent;
+static BOOL gAudioEncodeThreadStop;
+static volatile LONG gAudioEncodeRequested;
+static BOOL gVideoUpdateThreadStop;
+static volatile LONG gVideoUpdateRequested;
+static BOOL gCliOneShot;
+static DWORD gCliCaptureMode;
+static DWORD gCliDurationSec;
+static BOOL gCliSystemAudioOverride;
+static BOOL gCliSystemAudioEnabled;
+static BOOL gCliMicOverride;
+static BOOL gCliMicEnabled;
+static BOOL gCliMinimize;
+static WCHAR gCliOutputPath[MAX_PATH];
+static int gExitCode;
+static WCHAR gHotkeyRegisterErrors[256];
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static UINT64 gDiagFrameCallbackCount;
+static UINT64 gDiagFrameCallbackMaxGap;
+static UINT64 gDiagFrameCallbackLastTime;
+static UINT64 gDiagTraceNextHeartbeat;
+#endif
+
+static void CancelDelayedCapture(void);
+static BOOL TryGetLegacyConfigPath(LPCWSTR NewConfigPath, WCHAR* LegacyConfigPath, size_t LegacyConfigPathCount);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static void AppendStopTrace(LPCWSTR Stage);
+#endif
+
+// when selecting rectangle to record
+static HMONITOR gRectMonitor;
+static HDC gRectContext;
+static HDC gRectDarkContext;
+static HBITMAP gRectBitmap;
+static HBITMAP gRectDarkBitmap;
+static DWORD gRectWidth;
+static DWORD gRectHeight;
+static BOOL gRectSelected;
+static POINT gRectSelection[2];
+static POINT gRectMousePos;
+static int gRectResize;
+static int gRectSetSize[2];
+static BOOL gRectSetSizeClick;
+
+// globals
+static HWND gWindow;
+static Config gConfig;
+static AudioCapture gAudio;
+static AudioCapture gMicAudio;
+static ScreenCapture gCapture;
+static Encoder gEncoder;
+
+static BOOL HasActiveAudioCapture(void)
+{
+	return gAudio.RecordClient || gMicAudio.RecordClient;
+}
+
+static DWORD GetAudioBufferPressurePercent(void)
+{
+	UINT32 MaxBuffered = 0;
+	UINT32 MaxCapacity = 0;
+
+	if (gAudio.RecordClient && gAudio.BufferSize != 0)
+	{
+		MaxBuffered = max(MaxBuffered, AudioCapture_GetBufferedBytes(&gAudio));
+		MaxCapacity = max(MaxCapacity, gAudio.BufferSize);
+	}
+
+	if (gMicAudio.RecordClient && gMicAudio.BufferSize != 0)
+	{
+		MaxBuffered = max(MaxBuffered, AudioCapture_GetBufferedBytes(&gMicAudio));
+		MaxCapacity = max(MaxCapacity, gMicAudio.BufferSize);
+	}
+
+	if (MaxCapacity == 0)
+	{
+		return 0;
+	}
+
+	return (DWORD)(((UINT64)MaxBuffered * 100) / MaxCapacity);
+}
+
+static void ApplyAudioPressureGovernor(void)
+{
+	if (!gConfig.EnableAdaptiveGovernor || gRecordingAdaptiveFramerate == 0 || !HasActiveAudioCapture())
+	{
+		return;
+	}
+
+	DWORD BufferedPercent = GetAudioBufferPressurePercent();
+	if (BufferedPercent >= 75)
+	{
+		DWORD EmergencyMinFramerate = max(1u, min(5u, gRecordingAdaptiveMaxFramerate));
+		gRecordingAdaptiveFramerate = min(gRecordingAdaptiveFramerate, EmergencyMinFramerate);
+	}
+	else if (BufferedPercent >= 50 && gRecordingAdaptiveFramerate > gRecordingAdaptiveMinFramerate)
+	{
+		DWORD Step = max(1u, gRecordingAdaptiveFramerate / 4);
+		DWORD Next = gRecordingAdaptiveFramerate > Step ? gRecordingAdaptiveFramerate - Step : gRecordingAdaptiveMinFramerate;
+		gRecordingAdaptiveFramerate = max(gRecordingAdaptiveMinFramerate, Next);
+	}
+}
+
+static BOOL TryGetLegacyConfigPath(LPCWSTR NewConfigPath, WCHAR* LegacyConfigPath, size_t LegacyConfigPathCount)
+{
+	if (!NewConfigPath || !LegacyConfigPath || LegacyConfigPathCount == 0)
+	{
+		return FALSE;
+	}
+
+	LegacyConfigPath[0] = 0;
+
+	LPCWSTR FileName = PathFindFileNameW(NewConfigPath);
+	if (!FileName || CompareStringOrdinal(FileName, 9, L"camstudio", 9, TRUE) != CSTR_EQUAL)
+	{
+		return FALSE;
+	}
+
+	WCHAR LegacyFileName[MAX_PATH];
+	StrFormat(LegacyFileName, L"wcap%ls", FileName + 9);
+
+	StrCpyNW(LegacyConfigPath, NewConfigPath, (int)LegacyConfigPathCount);
+	LPWSTR LegacyName = PathFindFileNameW(LegacyConfigPath);
+	if (!LegacyName)
+	{
+		LegacyConfigPath[0] = 0;
+		return FALSE;
+	}
+
+	size_t Remaining = LegacyConfigPathCount - (size_t)(LegacyName - LegacyConfigPath);
+	if (Remaining <= (size_t)lstrlenW(LegacyFileName))
+	{
+		LegacyConfigPath[0] = 0;
+		return FALSE;
+	}
+
+	StrCpyNW(LegacyName, LegacyFileName, (int)Remaining);
+	return TRUE;
+}
+
+static void ShowNotification(LPCWSTR Message, LPCWSTR Title, DWORD Flags)
+{
+	NOTIFYICONDATAW Data =
+	{
+		.cbSize = sizeof(Data),
+		.hWnd = gWindow,
+		.uFlags = NIF_INFO | NIF_TIP,
+		.dwInfoFlags = Flags, // NIIF_INFO, NIIF_WARNING, NIIF_ERROR
+	};
+	StrCpyNW(Data.szTip, CAMSTUDIO_TITLE, _countof(Data.szTip));
+	StrCpyNW(Data.szInfo, Message, _countof(Data.szInfo));
+	StrCpyNW(Data.szInfoTitle, Title ? Title : CAMSTUDIO_TITLE, _countof(Data.szInfoTitle));
+	Shell_NotifyIconW(NIM_MODIFY, &Data);
+}
+
+static void UpdateTrayTitle(LPCWSTR Title)
+{
+	NOTIFYICONDATAW Data =
+	{
+		.cbSize = sizeof(Data),
+		.hWnd = gWindow,
+		.uFlags = NIF_TIP,
+	};
+	StrCpyNW(Data.szTip, Title, _countof(Data.szTip));
+	Shell_NotifyIconW(NIM_MODIFY, &Data);
+}
+
+static void UpdateTrayIcon(HICON Icon)
+{
+	NOTIFYICONDATAW Data =
+	{
+		.cbSize = sizeof(Data),
+		.hWnd = gWindow,
+		.uFlags = NIF_ICON,
+		.hIcon = Icon,
+	};
+	Shell_NotifyIconW(NIM_MODIFY, &Data);
+}
+
+static HICON GetCurrentTrayIcon(void)
+{
+	if (!gRecording)
+	{
+		return gIcon1;
+	}
+	if (gRecordingPaused && gIconPaused)
+	{
+		return gIconPaused;
+	}
+	return gIcon2;
+}
+
+static void UpdateRecordingTrayTitle(void)
+{
+	if (!gRecording)
+	{
+		UpdateTrayTitle(CAMSTUDIO_TITLE);
+	}
+	else if (gRecordingPaused)
+	{
+		UpdateTrayTitle(L"Recording (PAUSED)");
+	}
+	else
+	{
+		UpdateTrayTitle(L"Recording");
+	}
+}
+
+static HICON CreatePausedTrayIcon(HICON BaseIcon)
+{
+	ICONINFO IconInfo;
+	if (!GetIconInfo(BaseIcon, &IconInfo))
+	{
+		return NULL;
+	}
+
+	HICON Result = NULL;
+	HDC ScreenDC = NULL;
+	HDC SourceDC = NULL;
+	HDC TargetDC = NULL;
+	HBITMAP NewColor = NULL;
+	HBITMAP SourceOld = NULL;
+	HBITMAP TargetOld = NULL;
+
+	BITMAP Bitmap;
+	if (IconInfo.hbmColor == NULL || !GetObjectW(IconInfo.hbmColor, sizeof(Bitmap), &Bitmap))
+	{
+		goto cleanup;
+	}
+
+	ScreenDC = GetDC(NULL);
+	if (!ScreenDC)
+	{
+		goto cleanup;
+	}
+	SourceDC = CreateCompatibleDC(ScreenDC);
+	TargetDC = CreateCompatibleDC(ScreenDC);
+	NewColor = CreateCompatibleBitmap(ScreenDC, Bitmap.bmWidth, Bitmap.bmHeight);
+	if (!SourceDC || !TargetDC || !NewColor)
+	{
+		goto cleanup;
+	}
+
+	SourceOld = (HBITMAP)SelectObject(SourceDC, IconInfo.hbmColor);
+	TargetOld = (HBITMAP)SelectObject(TargetDC, NewColor);
+	if (!SourceOld || !TargetOld)
+	{
+		goto cleanup;
+	}
+
+	BitBlt(TargetDC, 0, 0, Bitmap.bmWidth, Bitmap.bmHeight, SourceDC, 0, 0, SRCCOPY);
+
+	// Make pause bars short/thick so they stay inside the red recording dot at tray sizes.
+	int BarWidth = max(2, Bitmap.bmWidth / 5);
+	int GapWidth = max(1, Bitmap.bmWidth / 12);
+	int BarHeight = max(3, Bitmap.bmHeight / 3);
+	int Top = (Bitmap.bmHeight - BarHeight) / 2;
+	int Left = (Bitmap.bmWidth - (2 * BarWidth + GapWidth)) / 2;
+	Left -= max(1, Bitmap.bmWidth / 12);
+
+	RECT OuterLeft = { Left - 1, Top - 1, Left + BarWidth + 1, Top + BarHeight + 1 };
+	RECT OuterRight = { Left + BarWidth + GapWidth - 1, Top - 1, Left + (2 * BarWidth) + GapWidth + 1, Top + BarHeight + 1 };
+	RECT InnerLeft = { Left, Top, Left + BarWidth, Top + BarHeight };
+	RECT InnerRight = { Left + BarWidth + GapWidth, Top, Left + (2 * BarWidth) + GapWidth, Top + BarHeight };
+
+	HBRUSH OutlineBrush = CreateSolidBrush(RGB(0, 0, 0));
+	HBRUSH FillBrush = CreateSolidBrush(RGB(255, 255, 255));
+	if (OutlineBrush && FillBrush)
+	{
+		FillRect(TargetDC, &OuterLeft, OutlineBrush);
+		FillRect(TargetDC, &OuterRight, OutlineBrush);
+		FillRect(TargetDC, &InnerLeft, FillBrush);
+		FillRect(TargetDC, &InnerRight, FillBrush);
+	}
+	if (OutlineBrush)
+	{
+		DeleteObject(OutlineBrush);
+	}
+	if (FillBrush)
+	{
+		DeleteObject(FillBrush);
+	}
+
+	ICONINFO NewIconInfo = IconInfo;
+	NewIconInfo.hbmColor = NewColor;
+	Result = CreateIconIndirect(&NewIconInfo);
+
+cleanup:
+	if (SourceOld)
+	{
+		SelectObject(SourceDC, SourceOld);
+	}
+	if (TargetOld)
+	{
+		SelectObject(TargetDC, TargetOld);
+	}
+	if (SourceDC)
+	{
+		DeleteDC(SourceDC);
+	}
+	if (TargetDC)
+	{
+		DeleteDC(TargetDC);
+	}
+	if (ScreenDC)
+	{
+		ReleaseDC(NULL, ScreenDC);
+	}
+	if (NewColor)
+	{
+		DeleteObject(NewColor);
+	}
+	if (IconInfo.hbmColor)
+	{
+		DeleteObject(IconInfo.hbmColor);
+	}
+	if (IconInfo.hbmMask)
+	{
+		DeleteObject(IconInfo.hbmMask);
+	}
+	return Result;
+}
+
+static void AddTrayIcon(HWND Window)
+{
+	NOTIFYICONDATAW Data =
+	{
+		.cbSize = sizeof(Data),
+		.hWnd = Window,
+		.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP,
+		.uCallbackMessage = WM_CAMSTUDIO_COMMAND,
+		.hIcon = GetCurrentTrayIcon(),
+	};
+	StrCpyNW(Data.szTip, CAMSTUDIO_TITLE, _countof(Data.szTip));
+	Shell_NotifyIconW(NIM_ADD, &Data);
+}
+
+static void RemoveTrayIcon(HWND Window)
+{
+	NOTIFYICONDATAW Data =
+	{
+		.cbSize = sizeof(Data),
+		.hWnd = Window,
+	};
+	Shell_NotifyIconW(NIM_DELETE, &Data);
+}
+
+static void ShowFileInFolder(LPCWSTR Filename)
+{
+	SFGAOF Flags;
+	PIDLIST_ABSOLUTE List;
+	if (Filename[0] && SUCCEEDED(SHParseDisplayName(Filename, NULL, &List, 0, &Flags)))
+	{
+		HR(SHOpenFolderAndSelectItems(List, 0, NULL, 0));
+		CoTaskMemFree(List);
+	}
+}
+
+static BOOL BuildRecordingPaths(const SYSTEMTIME* Time)
+{
+	for (UINT Index = 0; Index < 1000; Index++)
+	{
+		WCHAR BaseName[128];
+		if (Index == 0)
+		{
+			StrFormat(BaseName, L"%04u%02u%02u_%02u%02u%02u", Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond);
+		}
+		else
+		{
+			StrFormat(BaseName, L"%04u%02u%02u_%02u%02u%02u_%03u", Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond, Index);
+		}
+
+		WCHAR FinalName[160];
+		WCHAR TempName[160];
+		StrFormat(FinalName, L"%ls.mp4", BaseName);
+		StrFormat(TempName, L"%ls.tmp.mp4", BaseName);
+
+		StrCpyW(gRecordingPath, gConfig.OutputFolder);
+		PathAppendW(gRecordingPath, FinalName);
+		StrCpyW(gRecordingTempPath, gConfig.OutputFolder);
+		PathAppendW(gRecordingTempPath, TempName);
+
+		if (!PathFileExistsW(gRecordingPath) && !PathFileExistsW(gRecordingTempPath))
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
+static BOOL EnsureOutputDirectoryExists(LPCWSTR Folder)
+{
+	if (Folder == NULL || Folder[0] == 0)
+	{
+		return FALSE;
+	}
+
+	if (PathFileExistsW(Folder))
+	{
+		return PathIsDirectoryW(Folder);
+	}
+
+	int Result = SHCreateDirectoryExW(NULL, Folder, NULL);
+	return Result == ERROR_SUCCESS || Result == ERROR_FILE_EXISTS || Result == ERROR_ALREADY_EXISTS;
+}
+
+static BOOL TestOutputDirectoryWritable(LPCWSTR Folder, DWORD* Error)
+{
+	if (Error)
+	{
+		*Error = ERROR_SUCCESS;
+	}
+
+	if (Folder == NULL || Folder[0] == 0)
+	{
+		if (Error)
+		{
+			*Error = ERROR_PATH_NOT_FOUND;
+		}
+		return FALSE;
+	}
+
+	WCHAR ProbeFile[MAX_PATH];
+	if (GetTempFileNameW(Folder, L"wcp", 0, ProbeFile) == 0)
+	{
+		if (Error)
+		{
+			*Error = GetLastError();
+		}
+		return FALSE;
+	}
+
+	HANDLE File = CreateFileW(ProbeFile, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		DWORD Last = GetLastError();
+		DeleteFileW(ProbeFile);
+		if (Error)
+		{
+			*Error = Last;
+		}
+		return FALSE;
+	}
+
+	CloseHandle(File);
+	DeleteFileW(ProbeFile);
+	return TRUE;
+}
+
+static BOOL BuildRecordingPathsFromCliOutput(LPCWSTR OutputPath)
+{
+	WCHAR FullPath[MAX_PATH];
+	DWORD FullLen = GetFullPathNameW(OutputPath, _countof(FullPath), FullPath, NULL);
+	if (FullLen == 0 || FullLen >= _countof(FullPath))
+	{
+		return FALSE;
+	}
+
+	if (PathIsDirectoryW(FullPath))
+	{
+		if (!EnsureOutputDirectoryExists(FullPath))
+		{
+			return FALSE;
+		}
+
+		WCHAR SavedFolder[MAX_PATH];
+		StrCpyNW(SavedFolder, gConfig.OutputFolder, _countof(SavedFolder));
+		StrCpyNW(gConfig.OutputFolder, FullPath, _countof(gConfig.OutputFolder));
+
+		SYSTEMTIME Time;
+		GetLocalTime(&Time);
+		BOOL Result = BuildRecordingPaths(&Time);
+		StrCpyNW(gConfig.OutputFolder, SavedFolder, _countof(gConfig.OutputFolder));
+		return Result;
+	}
+
+	WCHAR FinalPath[MAX_PATH];
+	StrCpyNW(FinalPath, FullPath, _countof(FinalPath));
+	if (PathFindExtensionW(FinalPath)[0] == 0)
+	{
+		if (lstrlenW(FinalPath) + 4 >= _countof(FinalPath))
+		{
+			return FALSE;
+		}
+		StrCatW(FinalPath, L".mp4");
+	}
+
+	WCHAR Directory[MAX_PATH];
+	StrCpyNW(Directory, FinalPath, _countof(Directory));
+	if (!PathRemoveFileSpecW(Directory) || !EnsureOutputDirectoryExists(Directory))
+	{
+		return FALSE;
+	}
+
+	WCHAR TempPath[MAX_PATH];
+	StrCpyNW(TempPath, FinalPath, _countof(TempPath));
+	PathRemoveExtensionW(TempPath);
+	if (lstrlenW(TempPath) + lstrlenW(L".tmp.mp4") >= _countof(TempPath))
+	{
+		return FALSE;
+	}
+	StrCatW(TempPath, L".tmp.mp4");
+
+	if (PathFileExistsW(FinalPath) || PathFileExistsW(TempPath))
+	{
+		return FALSE;
+	}
+
+	StrCpyNW(gRecordingPath, FinalPath, _countof(gRecordingPath));
+	StrCpyNW(gRecordingTempPath, TempPath, _countof(gRecordingTempPath));
+	return TRUE;
+}
+
+static BOOL HasMinimumDiskSpaceMB(LPCWSTR Folder, DWORD MinFreeMB)
+{
+	if (MinFreeMB == 0)
+	{
+		return TRUE;
+	}
+
+	ULARGE_INTEGER FreeBytesAvailable = { 0 };
+	if (!GetDiskFreeSpaceExW(Folder, &FreeBytesAvailable, NULL, NULL))
+	{
+		return TRUE;
+	}
+
+	UINT64 MinBytes = (UINT64)MinFreeMB << 20;
+	return FreeBytesAvailable.QuadPart >= MinBytes;
+}
+
+static UINT64 AdjustRecordingTime(UINT64 Time)
+{
+	return (Time > gRecordingPausedTime) ? (Time - gRecordingPausedTime) : 0;
+}
+
+static void BeginVideoEncoderWork(volatile LONG* SpecificBusyCount)
+{
+	InterlockedIncrement(SpecificBusyCount);
+	InterlockedIncrement(&gVideoEncoderBusyCount);
+}
+
+static void EndVideoEncoderWork(volatile LONG* SpecificBusyCount)
+{
+	InterlockedDecrement(SpecificBusyCount);
+	LONG Remaining = InterlockedDecrement(&gVideoEncoderBusyCount);
+	if (Remaining == 0)
+	{
+		WakeByAddressAll((PVOID)&gVideoEncoderBusyCount);
+	}
+}
+
+static void WaitForVideoEncoderIdle(void)
+{
+	for (;;)
+	{
+		LONG Busy = InterlockedCompareExchange(&gVideoEncoderBusyCount, 0, 0);
+		if (Busy == 0)
+		{
+			return;
+		}
+
+		WaitOnAddress((PVOID)&gVideoEncoderBusyCount, &Busy, sizeof(Busy), 100);
+	}
+}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static void AppendVideoEncoderWaitCountsTrace(LPCWSTR Stage)
+{
+	WCHAR Text[128];
+	LONG TotalBusy = InterlockedCompareExchange(&gVideoEncoderBusyCount, 0, 0);
+	LONG FrameBusy = InterlockedCompareExchange(&gVideoFrameEncodeBusyCount, 0, 0);
+	LONG UpdateBusy = InterlockedCompareExchange(&gVideoUpdateEncodeBusyCount, 0, 0);
+	StrFormat(Text, L"%ls total=%ld frame=%ld update=%ld", Stage, TotalBusy, FrameBusy, UpdateBusy);
+	AppendStopTrace(Text);
+}
+#endif
+
+static void DrainCapturedAudio(void)
+{
+	if (gEncoder.StartTime == 0)
+	{
+		return;
+	}
+
+	AudioCaptureData Data;
+	while (gAudio.RecordClient && AudioCapture_GetData(&gAudio, &Data, gEncoder.StartTime))
+	{
+		AudioCapture_ReleaseData(&gAudio, &Data);
+	}
+
+	if (gMicAudio.RecordClient)
+	{
+		while (AudioCapture_GetData(&gMicAudio, &Data, gEncoder.StartTime))
+		{
+			AudioCapture_ReleaseData(&gMicAudio, &Data);
+		}
+	}
+}
+
+static void ApplyMicrophoneVolume(void* Samples, UINT32 FrameCount)
+{
+	if (FrameCount == 0 || gMicAudio.Format == NULL)
+	{
+		return;
+	}
+
+	DWORD Volume = min(200, gConfig.MicrophoneVolume);
+	if (Volume == 100)
+	{
+		return;
+	}
+
+	float Gain = (float)Volume / 100.0f;
+	UINT32 Channels = gMicAudio.Format->nChannels ? gMicAudio.Format->nChannels : 1;
+	UINT32 SampleCount = FrameCount * Channels;
+
+	if (gMicAudio.Format->wBitsPerSample == 32)
+	{
+		float* Data = Samples;
+		for (UINT32 Index = 0; Index < SampleCount; Index++)
+		{
+			float Value = Data[Index] * Gain;
+			Data[Index] = fmaxf(-1.0f, fminf(1.0f, Value));
+		}
+	}
+	else if (gMicAudio.Format->wBitsPerSample == 16)
+	{
+		SHORT* Data = Samples;
+		for (UINT32 Index = 0; Index < SampleCount; Index++)
+		{
+			float Value = (float)Data[Index] * Gain;
+			Value = fmaxf(-32768.0f, fminf(32767.0f, Value));
+			Data[Index] = (SHORT)Value;
+		}
+	}
+}
+
+static BOOL EnsureAudioMixBuffer(UINT32 Size)
+{
+	if (Size <= gAudioMixBufferSize)
+	{
+		return TRUE;
+	}
+
+	BYTE* Buffer = gAudioMixBuffer
+		? HeapReAlloc(GetProcessHeap(), 0, gAudioMixBuffer, Size)
+		: HeapAlloc(GetProcessHeap(), 0, Size);
+	if (!Buffer)
+	{
+		return FALSE;
+	}
+
+	gAudioMixBuffer = Buffer;
+	gAudioMixBufferSize = Size;
+	return TRUE;
+}
+
+static void MixAudioFrames(BYTE* Output, const BYTE* System, const BYTE* Mic, UINT32 FrameCount, UINT32 Channels, UINT16 BitsPerSample, float MicGain)
+{
+	UINT32 SampleCount = FrameCount * Channels;
+	float MixScale = (System && Mic) ? 0.5f : 1.0f;
+	if (BitsPerSample == 32)
+	{
+		float* Out = (float*)Output;
+		const float* Sys = (const float*)System;
+		const float* MicIn = (const float*)Mic;
+		for (UINT32 Index = 0; Index < SampleCount; Index++)
+		{
+			float S = Sys ? Sys[Index] : 0.0f;
+			float M = MicIn ? MicIn[Index] * MicGain : 0.0f;
+			Out[Index] = fmaxf(-1.0f, fminf(1.0f, (S + M) * MixScale));
+		}
+	}
+	else if (BitsPerSample == 16)
+	{
+		SHORT* Out = (SHORT*)Output;
+		const SHORT* Sys = (const SHORT*)System;
+		const SHORT* MicIn = (const SHORT*)Mic;
+		for (UINT32 Index = 0; Index < SampleCount; Index++)
+		{
+			float S = Sys ? (float)Sys[Index] : 0.0f;
+			float M = MicIn ? (float)MicIn[Index] * MicGain : 0.0f;
+			float V = fmaxf(-32768.0f, fminf(32767.0f, (S + M) * MixScale));
+			Out[Index] = (SHORT)V;
+		}
+	}
+	else
+	{
+		if (System)
+		{
+			CopyMemory(Output, System, FrameCount * (Channels * BitsPerSample / 8));
+		}
+		else if (Mic)
+		{
+			CopyMemory(Output, Mic, FrameCount * (Channels * BitsPerSample / 8));
+		}
+		else
+		{
+			ZeroMemory(Output, FrameCount * (Channels * BitsPerSample / 8));
+		}
+	}
+}
+
+typedef struct
+{
+	BOOL Valid;
+	AudioCapture* Capture;
+	AudioCaptureData Data;
+	BYTE* Samples;
+	UINT32 FrameCount;
+	UINT64 Time;
+	UINT32 SampleRate;
+	UINT32 BytesPerFrame;
+}
+PendingAudio;
+
+static PendingAudio gPendingSystemAudio;
+static PendingAudio gPendingMicAudio;
+
+static void PendingAudio_Release(PendingAudio* Pending)
+{
+	if (Pending->Valid)
+	{
+		AudioCapture_ReleaseData(Pending->Capture, &Pending->Data);
+		ZeroMemory(Pending, sizeof(*Pending));
+	}
+}
+
+static void ResetPendingCapturedAudio(void)
+{
+	PendingAudio_Release(&gPendingSystemAudio);
+	PendingAudio_Release(&gPendingMicAudio);
+}
+
+static void PendingAudio_Advance(PendingAudio* Pending, UINT32 Frames)
+{
+	if (!Pending->Valid)
+	{
+		return;
+	}
+
+	if (Frames >= Pending->FrameCount)
+	{
+		PendingAudio_Release(Pending);
+		return;
+	}
+
+	Pending->Samples += Frames * Pending->BytesPerFrame;
+	Pending->FrameCount -= Frames;
+	Pending->Time += (UINT64)Frames * gTickFreq.QuadPart / Pending->SampleRate;
+}
+
+static BOOL PendingAudio_Load(PendingAudio* Pending, AudioCapture* Capture)
+{
+	if (Pending->Valid)
+	{
+		return TRUE;
+	}
+
+	for (;;)
+	{
+		AudioCaptureData Data;
+		if (!AudioCapture_GetData(Capture, &Data, gEncoder.StartTime))
+		{
+			return FALSE;
+		}
+
+		UINT64 Time = AdjustRecordingTime(Data.Time);
+		UINT32 FrameCount = (UINT32)Data.Count;
+		UINT32 SampleRate = Capture->Format->nSamplesPerSec;
+		UINT32 BytesPerFrame = Capture->Format->nBlockAlign;
+		BYTE* Samples = (BYTE*)Data.Samples;
+
+		if (Time < gEncoder.StartTime)
+		{
+			UINT64 TimeToSkip = gEncoder.StartTime - Time;
+			UINT32 FramesToSkip = (UINT32)((TimeToSkip * SampleRate - 1) / gTickFreq.QuadPart + 1);
+			if (FramesToSkip < FrameCount)
+			{
+				Time += (UINT64)FramesToSkip * gTickFreq.QuadPart / SampleRate;
+				FrameCount -= FramesToSkip;
+				Samples += FramesToSkip * BytesPerFrame;
+			}
+			else
+			{
+				FrameCount = 0;
+			}
+		}
+
+		if (FrameCount == 0)
+		{
+			AudioCapture_ReleaseData(Capture, &Data);
+			continue;
+		}
+
+		Pending->Valid = TRUE;
+		Pending->Capture = Capture;
+		Pending->Data = Data;
+		Pending->Samples = Samples;
+		Pending->FrameCount = FrameCount;
+		Pending->Time = Time;
+		Pending->SampleRate = SampleRate;
+		Pending->BytesPerFrame = BytesPerFrame;
+		return TRUE;
+	}
+}
+
+static BOOL SubmitMixedAudioSamples(const void* Samples, UINT32 Frames, UINT64 SourceTime, UINT32 SampleRate)
+{
+	if (Frames == 0)
+	{
+		return TRUE;
+	}
+
+	if (gAudioOutputTime == 0)
+	{
+		gAudioOutputTime = SourceTime;
+		gAudioOutputRemainder = 0;
+	}
+
+	EnterCriticalSection(&gEncoderLock);
+	BOOL Accepted = Encoder_NewSamples(&gEncoder, Samples, Frames, gAudioOutputTime, gTickFreq.QuadPart);
+	LeaveCriticalSection(&gEncoderLock);
+
+	if (Accepted)
+	{
+		UINT64 Step = (UINT64)Frames * gTickFreq.QuadPart + gAudioOutputRemainder;
+		gAudioOutputTime += Step / SampleRate;
+		gAudioOutputRemainder = Step % SampleRate;
+	}
+	return Accepted;
+}
+
+static void EncodeCapturedAudio(BOOL DrainAll)
+{
+	if (gEncoder.StartTime == 0)
+	{
+		// we don't know when first video frame starts yet
+		return;
+	}
+
+	BOOL HaveSystem = gAudio.RecordClient != NULL;
+	BOOL HaveMic = gMicAudio.RecordClient != NULL;
+	BOOL CanMixMic = HaveMic
+		&& HaveSystem
+		&& gAudio.Format
+		&& gMicAudio.Format
+		&& gAudio.Format->nSamplesPerSec == gMicAudio.Format->nSamplesPerSec
+		&& gAudio.Format->nBlockAlign == gMicAudio.Format->nBlockAlign
+		&& gAudio.Format->nChannels == gMicAudio.Format->nChannels
+		&& gAudio.Format->wBitsPerSample == gMicAudio.Format->wBitsPerSample;
+
+#if CAMSTUDIO_ENABLE_DUAL_TRACK
+	BOOL DualTrack = HaveSystem && HaveMic && gConfig.AudioMixMode == CONFIG_AUDIO_MIX_DUAL;
+#else
+	BOOL DualTrack = FALSE;
+#endif
+
+	if (HaveSystem && HaveMic && !DualTrack && !CanMixMic)
+	{
+		HaveMic = FALSE;
+	}
+
+	float MicGain = (float)min(200, gConfig.MicrophoneVolume) / 100.0f;
+	PendingAudio* System = &gPendingSystemAudio;
+	PendingAudio* Mic = &gPendingMicAudio;
+	DWORD Iterations = 0;
+	const DWORD MaxRealtimeIterations = 64;
+	const UINT64 MixAlignTolerance = max(1ULL, gTickFreq.QuadPart / 100); // 10 msec keeps mic/system clocks from chattering
+
+	for (;;)
+	{
+		if (!DrainAll && !gRecording)
+		{
+			break;
+		}
+
+		if (!DrainAll && ++Iterations > MaxRealtimeIterations)
+		{
+			break;
+		}
+
+		BOOL HaveSystemData = HaveSystem ? PendingAudio_Load(System, &gAudio) : FALSE;
+		BOOL HaveMicData = HaveMic ? PendingAudio_Load(Mic, &gMicAudio) : FALSE;
+		if (!HaveSystemData && !HaveMicData)
+		{
+			break;
+		}
+
+#if CAMSTUDIO_ENABLE_DUAL_TRACK
+		if (DualTrack)
+		{
+			if (HaveSystemData)
+			{
+				EnterCriticalSection(&gEncoderLock);
+				BOOL Accepted = Encoder_NewSamples(&gEncoder, System->Samples, System->FrameCount, System->Time, gTickFreq.QuadPart);
+				LeaveCriticalSection(&gEncoderLock);
+				if (!Accepted)
+				{
+					break;
+				}
+				PendingAudio_Release(System);
+				continue;
+			}
+			if (HaveMicData)
+			{
+				if (MicGain != 1.0f)
+				{
+					ApplyMicrophoneVolume(Mic->Samples, Mic->FrameCount);
+				}
+				EnterCriticalSection(&gEncoderLock);
+				BOOL Accepted = Encoder_NewMicSamples(&gEncoder, Mic->Samples, Mic->FrameCount, Mic->Time, gTickFreq.QuadPart);
+				LeaveCriticalSection(&gEncoderLock);
+				if (!Accepted)
+				{
+					break;
+				}
+				PendingAudio_Release(Mic);
+				continue;
+			}
+		}
+#endif
+
+		if (HaveSystemData && (!HaveMicData || System->Time + MixAlignTolerance < Mic->Time))
+		{
+			UINT32 Frames = System->FrameCount;
+			if (HaveMicData)
+			{
+				UINT64 Delta = Mic->Time - System->Time;
+				UINT32 FramesToMic = (UINT32)((Delta * System->SampleRate) / gTickFreq.QuadPart);
+				if (FramesToMic == 0)
+				{
+					FramesToMic = 1;
+				}
+				Frames = min(Frames, FramesToMic);
+			}
+
+			BOOL Accepted = SubmitMixedAudioSamples(System->Samples, Frames, System->Time, System->SampleRate);
+			if (!Accepted)
+			{
+				break;
+			}
+			PendingAudio_Advance(System, Frames);
+			continue;
+		}
+
+		if (HaveMicData && (!HaveSystemData || Mic->Time + MixAlignTolerance < System->Time))
+		{
+			UINT32 Frames = Mic->FrameCount;
+			if (HaveSystemData)
+			{
+				UINT64 Delta = System->Time - Mic->Time;
+				UINT32 FramesToSystem = (UINT32)((Delta * Mic->SampleRate) / gTickFreq.QuadPart);
+				if (FramesToSystem == 0)
+				{
+					FramesToSystem = 1;
+				}
+				Frames = min(Frames, FramesToSystem);
+			}
+
+			UINT32 MixSize = Frames * Mic->BytesPerFrame;
+			if (EnsureAudioMixBuffer(MixSize))
+			{
+				MixAudioFrames(gAudioMixBuffer, NULL, Mic->Samples, Frames, Mic->Capture->Format->nChannels, Mic->Capture->Format->wBitsPerSample, MicGain);
+				BOOL Accepted = SubmitMixedAudioSamples(gAudioMixBuffer, Frames, Mic->Time, Mic->SampleRate);
+				if (!Accepted)
+				{
+					break;
+				}
+				PendingAudio_Advance(Mic, Frames);
+				continue;
+			}
+			PendingAudio_Advance(Mic, Frames);
+			continue;
+		}
+
+		UINT32 Frames = min(System->FrameCount, Mic->FrameCount);
+		UINT32 MixSize = Frames * System->BytesPerFrame;
+		if (EnsureAudioMixBuffer(MixSize))
+		{
+			MixAudioFrames(gAudioMixBuffer, System->Samples, Mic->Samples, Frames, System->Capture->Format->nChannels, System->Capture->Format->wBitsPerSample, MicGain);
+			BOOL Accepted = SubmitMixedAudioSamples(gAudioMixBuffer, Frames, System->Time, System->SampleRate);
+			if (!Accepted)
+			{
+				break;
+			}
+			PendingAudio_Advance(System, Frames);
+			PendingAudio_Advance(Mic, Frames);
+			continue;
+		}
+		PendingAudio_Advance(System, Frames);
+		PendingAudio_Advance(Mic, Frames);
+	}
+
+	if (DrainAll)
+	{
+		ResetPendingCapturedAudio();
+	}
+}
+
+static DWORD WINAPI AudioEncodeThreadProc(LPVOID Arg)
+{
+	UNREFERENCED_PARAMETER(Arg);
+
+	for (;;)
+	{
+		DWORD Wait = WaitForSingleObject(gAudioEncodeEvent, INFINITE);
+		if (Wait != WAIT_OBJECT_0)
+		{
+			break;
+		}
+		if (gAudioEncodeThreadStop)
+		{
+			break;
+		}
+
+		if (InterlockedExchange(&gAudioEncodeRequested, 0))
+		{
+			EnterCriticalSection(&gAudioEncodeLock);
+			if (gRecording)
+			{
+				if (gRecordingPaused)
+				{
+					DrainCapturedAudio();
+				}
+				else
+				{
+					EncodeCapturedAudio(FALSE);
+				}
+			}
+			LeaveCriticalSection(&gAudioEncodeLock);
+		}
+	}
+
+	return 0;
+}
+
+static DWORD WINAPI VideoUpdateThreadProc(LPVOID Arg)
+{
+	UNREFERENCED_PARAMETER(Arg);
+
+	for (;;)
+	{
+		DWORD Wait = WaitForSingleObject(gVideoUpdateEvent, INFINITE);
+		if (Wait != WAIT_OBJECT_0)
+		{
+			break;
+		}
+		if (gVideoUpdateThreadStop)
+		{
+			break;
+		}
+
+		if (InterlockedExchange(&gVideoUpdateRequested, 0))
+		{
+			LARGE_INTEGER Time;
+			QueryPerformanceCounter(&Time);
+			BOOL DoUpdate = FALSE;
+			UINT64 RecordingTime = 0;
+			UINT64 FreshCaptureThreshold = max(1ULL, gTickFreq.QuadPart / 4); // 250 msec
+			EnterCriticalSection(&gVideoEncodeLock);
+			if (gRecording && !gRecordingPaused)
+			{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+				if (gTickFreq.QuadPart != 0 && (UINT64)Time.QuadPart >= gDiagTraceNextHeartbeat)
+				{
+					AppendStopTrace(L"heartbeat.video_update");
+					gDiagTraceNextHeartbeat = (UINT64)Time.QuadPart + gTickFreq.QuadPart;
+				}
+#endif
+				ApplyAudioPressureGovernor();
+				RecordingTime = AdjustRecordingTime(Time.QuadPart);
+				if (GetAudioBufferPressurePercent() < 50)
+				{
+					if (gRecordingLastFrame == 0 || (int64_t)(RecordingTime - gRecordingLastFrame) >= (int64_t)FreshCaptureThreshold)
+					{
+						DoUpdate = TRUE;
+					}
+				}
+			}
+			LeaveCriticalSection(&gVideoEncodeLock);
+			if (DoUpdate)
+			{
+				BeginVideoEncoderWork(&gVideoUpdateEncodeBusyCount);
+				EnterCriticalSection(&gEncoderLock);
+				Encoder_Update(&gEncoder, RecordingTime, gTickFreq.QuadPart);
+				LeaveCriticalSection(&gEncoderLock);
+				EndVideoEncoderWork(&gVideoUpdateEncodeBusyCount);
+			}
+		}
+	}
+
+	return 0;
+}
+
+static void TogglePauseRecording(void)
+{
+	LARGE_INTEGER Time;
+	QueryPerformanceCounter(&Time);
+
+	if (!gRecordingPaused)
+	{
+		gRecordingPaused = TRUE;
+		gRecordingPauseStartTime = Time.QuadPart;
+	}
+	else
+	{
+		gRecordingPaused = FALSE;
+		gRecordingPausedTime += Time.QuadPart - gRecordingPauseStartTime;
+		gRecordingPauseStartTime = 0;
+	}
+
+	UpdateTrayIcon(GetCurrentTrayIcon());
+	UpdateRecordingTrayTitle();
+}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static BOOL GetRunTracePath(WCHAR* Path, size_t PathCount)
+{
+	DWORD Length = GetModuleFileNameW(NULL, Path, (DWORD)PathCount);
+	if (Length == 0 || Length >= PathCount)
+	{
+		return FALSE;
+	}
+	if (!PathRemoveFileSpecW(Path))
+	{
+		return FALSE;
+	}
+	if (!PathAppendW(Path, L"camstudio-runtrace.txt"))
+	{
+		return FALSE;
+	}
+	return TRUE;
+}
+
+static BOOL GetStopTracePath(WCHAR* Path, size_t PathCount)
+{
+	UNREFERENCED_PARAMETER(PathCount);
+	LPCWSTR BasePath = gRecordingTempPath[0] ? gRecordingTempPath : gRecordingPath;
+	if (BasePath[0] == 0)
+	{
+		return FALSE;
+	}
+	StrFormat(Path, L"%ls.stoptrace.txt", BasePath);
+	return TRUE;
+}
+
+static void AppendTraceFile(LPCWSTR Path, LPCWSTR Stage)
+{
+	if (Path == NULL || Path[0] == 0)
+	{
+		return;
+	}
+
+	HANDLE File = CreateFileW(Path, GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		return;
+	}
+	SetFilePointer(File, 0, NULL, FILE_END);
+
+	LARGE_INTEGER Time;
+	QueryPerformanceCounter(&Time);
+
+	WCHAR Text[256];
+	StrFormat(Text, L"%llu %ls\r\n", (unsigned long long)Time.QuadPart, Stage);
+
+	char Utf8[512];
+	int Utf8Len = WideCharToMultiByte(CP_UTF8, 0, Text, -1, Utf8, sizeof(Utf8), NULL, NULL);
+	if (Utf8Len > 1)
+	{
+		DWORD Written = 0;
+		WriteFile(File, Utf8, Utf8Len - 1, &Written, NULL);
+		FlushFileBuffers(File);
+	}
+
+	CloseHandle(File);
+}
+
+static void AppendStopTrace(LPCWSTR Stage)
+{
+	WCHAR Path[MAX_PATH];
+	if (GetRunTracePath(Path, _countof(Path)))
+	{
+		AppendTraceFile(Path, Stage);
+	}
+	if (GetStopTracePath(Path, _countof(Path)))
+	{
+		AppendTraceFile(Path, Stage);
+	}
+}
+
+static void DeleteStopTrace(void)
+{
+	// Keep stop traces on disk while this investigation is active.
+}
+
+static void WriteCaptureDiagnosticsSidecar(void)
+{
+	if (gRecordingPath[0] == 0)
+	{
+		return;
+	}
+
+	WCHAR DiagPath[MAX_PATH];
+	StrFormat(DiagPath, L"%ls.diag.txt", gRecordingPath);
+
+	HANDLE File = CreateFileW(DiagPath, GENERIC_WRITE, FILE_SHARE_READ, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		return;
+	}
+
+	EncoderDiagnostics EncDiag = { 0 };
+	AudioCaptureDiagnostics SysDiag = { 0 };
+	AudioCaptureDiagnostics MicDiag = { 0 };
+	BOOL ActiveSystemAudio = gAudio.RecordClient != NULL;
+	BOOL ActiveMicAudio = gMicAudio.RecordClient != NULL;
+	EnterCriticalSection(&gEncoderLock);
+	Encoder_GetDiagnostics(&gEncoder, &EncDiag);
+	LeaveCriticalSection(&gEncoderLock);
+	if (ActiveSystemAudio)
+	{
+		AudioCapture_GetDiagnostics(&gAudio, &SysDiag);
+	}
+	if (ActiveMicAudio)
+	{
+		AudioCapture_GetDiagnostics(&gMicAudio, &MicDiag);
+	}
+
+	UINT64 MaxCallbackGapMsec = 0;
+	if (gTickFreq.QuadPart != 0)
+	{
+		MaxCallbackGapMsec = MFllMulDiv(gDiagFrameCallbackMaxGap, 1000, gTickFreq.QuadPart, 0);
+	}
+
+	WCHAR Text[2048];
+	StrFormat(Text,
+		L"config_capture_audio=%u\r\n"
+		L"config_capture_microphone=%u\r\n"
+		L"config_application_local_audio=%u\r\n"
+		L"active_system_audio=%u\r\n"
+		L"active_microphone=%u\r\n"
+		L"frame_callback_count=%llu\r\n"
+		L"frame_callback_max_gap_ms=%llu\r\n"
+		L"video_duplicate_frames=%llu\r\n"
+		L"video_stream_ticks=%llu\r\n"
+		L"video_sample_wait_failures=%llu\r\n"
+		L"audio_backpressure_events=%llu\r\n"
+		L"mic_backpressure_events=%llu\r\n"
+		L"audio_overflow_count=%llu\r\n"
+		L"audio_near_overflow_count=%llu\r\n"
+		L"audio_max_buffered_bytes=%u\r\n"
+		L"mic_overflow_count=%llu\r\n"
+		L"mic_near_overflow_count=%llu\r\n"
+		L"mic_max_buffered_bytes=%u\r\n",
+		gConfig.CaptureAudio ? 1u : 0u,
+		gConfig.CaptureMicrophone ? 1u : 0u,
+		gConfig.ApplicationLocalAudio ? 1u : 0u,
+		ActiveSystemAudio ? 1u : 0u,
+		ActiveMicAudio ? 1u : 0u,
+		(unsigned long long)gDiagFrameCallbackCount,
+		(unsigned long long)MaxCallbackGapMsec,
+		(unsigned long long)EncDiag.VideoDuplicateFrames,
+		(unsigned long long)EncDiag.VideoStreamTicks,
+		(unsigned long long)EncDiag.VideoSampleWaitFailures,
+		(unsigned long long)EncDiag.AudioBackpressure,
+		(unsigned long long)EncDiag.MicBackpressure,
+		(unsigned long long)SysDiag.OverflowCount,
+		(unsigned long long)SysDiag.NearOverflowCount,
+		SysDiag.MaxBufferedBytes,
+		(unsigned long long)MicDiag.OverflowCount,
+		(unsigned long long)MicDiag.NearOverflowCount,
+		MicDiag.MaxBufferedBytes);
+
+	char Utf8[4096];
+	int Utf8Len = WideCharToMultiByte(CP_UTF8, 0, Text, -1, Utf8, sizeof(Utf8), NULL, NULL);
+	if (Utf8Len > 1)
+	{
+		DWORD Written = 0;
+		WriteFile(File, Utf8, Utf8Len - 1, &Written, NULL);
+	}
+
+	CloseHandle(File);
+}
+#endif
+
+static void StartRecording(ID3D11Device* Device, HWND Window)
+{
+	CancelDelayedCapture();
+
+	if (!gCliOutputPath[0] && !EnsureOutputDirectoryExists(gConfig.OutputFolder))
+	{
+		ShowNotification(L"Output folder does not exist and could not be created.", L"Cannot Start Recording", NIIF_WARNING);
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
+
+	BOOL PathsReady = FALSE;
+	if (gCliOutputPath[0])
+	{
+		PathsReady = BuildRecordingPathsFromCliOutput(gCliOutputPath);
+	}
+	else
+	{
+		SYSTEMTIME Time;
+		GetLocalTime(&Time);
+		PathsReady = BuildRecordingPaths(&Time);
+	}
+
+	if (!PathsReady)
+	{
+		ShowNotification(L"Cannot prepare output file path. Check output folder/path.", L"Cannot Start Recording", NIIF_WARNING);
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
+
+	WCHAR OutputDirectory[MAX_PATH];
+	StrCpyNW(OutputDirectory, gRecordingPath, _countof(OutputDirectory));
+	if (!PathRemoveFileSpecW(OutputDirectory) || OutputDirectory[0] == 0)
+	{
+		ShowNotification(L"Cannot prepare output folder. Check output folder/path.", L"Cannot Start Recording", NIIF_WARNING);
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
+
+	DWORD OutputWriteError = ERROR_SUCCESS;
+	if (!TestOutputDirectoryWritable(OutputDirectory, &OutputWriteError))
+	{
+		WCHAR Reason[256];
+		Reason[0] = 0;
+		DWORD ReasonLength = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+			NULL, OutputWriteError, 0, Reason, _countof(Reason), NULL);
+		if (ReasonLength > 0)
+		{
+			while (ReasonLength > 0 && (Reason[ReasonLength - 1] == L'\r' || Reason[ReasonLength - 1] == L'\n'))
+			{
+				Reason[--ReasonLength] = 0;
+			}
+		}
+		else
+		{
+			StrCpyW(Reason, L"Unknown system error");
+		}
+
+		WCHAR Text[1024];
+		StrFormat(Text,
+			L"Output folder is not writable.\n\nFolder: %ls\nError: %u (%ls)\n\nIf this is a OneDrive or protected folder, choose a local folder (for example C:\\Users\\<you>\\Videos\\CamStudio) or allow CamStudio through Windows Controlled Folder Access.",
+			OutputDirectory, OutputWriteError, Reason);
+		MessageBoxW(NULL, Text, L"Cannot Start Recording", MB_ICONWARNING);
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
+
+	WCHAR DiskGuardFolder[MAX_PATH];
+	LPCWSTR DiskGuardPath = gConfig.OutputFolder;
+	if (gCliOutputPath[0])
+	{
+		StrCpyNW(DiskGuardFolder, gRecordingPath, _countof(DiskGuardFolder));
+		if (PathRemoveFileSpecW(DiskGuardFolder) && DiskGuardFolder[0])
+		{
+			DiskGuardPath = DiskGuardFolder;
+		}
+	}
+
+	if (gConfig.EnableDiskGuard && !HasMinimumDiskSpaceMB(DiskGuardPath, gConfig.MinFreeSpaceMB))
+	{
+		WCHAR Text[256];
+		StrFormat(Text, L"Not enough free disk space.\nRequired free space: %u MB", gConfig.MinFreeSpaceMB);
+		ShowNotification(Text, L"Cannot Start Recording", NIIF_WARNING);
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
+
+	DWM_TIMING_INFO Info = { .cbSize = sizeof(Info) };
+	HR(DwmGetCompositionTimingInfo(NULL, &Info));
+
+	DWORD FramerateNum = Info.rateCompose.uiNumerator;
+	DWORD FramerateDen = Info.rateCompose.uiDenominator;
+	if (gConfig.VideoMaxFramerate > 0 && gConfig.VideoMaxFramerate * FramerateDen < FramerateNum)
+	{
+		// limit rate only if max framerate is specified and it is lower than compositor framerate
+		gRecordingLimitFramerate = gConfig.VideoMaxFramerate;
+		FramerateNum = gConfig.VideoMaxFramerate;
+		FramerateDen = 1;
+	}
+	else
+	{
+		gRecordingLimitFramerate = 0;
+	}
+
+	DWORD RecordingMaxFramerate = DIV_ROUND_UP(FramerateNum, FramerateDen);
+	if (RecordingMaxFramerate == 0)
+	{
+		RecordingMaxFramerate = 1;
+	}
+
+	if (gConfig.EnableAdaptiveGovernor)
+	{
+		DWORD BitrateFloorFps = 1;
+		if (gConfig.VideoBitrate > 0)
+		{
+			BitrateFloorFps = (DWORD)(((UINT64)RecordingMaxFramerate * gConfig.MinAdaptiveBitrateKbps + gConfig.VideoBitrate - 1) / gConfig.VideoBitrate);
+			BitrateFloorFps = max(1, BitrateFloorFps);
+		}
+		gRecordingAdaptiveMaxFramerate = RecordingMaxFramerate;
+		gRecordingAdaptiveMinFramerate = max(1, max(gConfig.MinAdaptiveFps, BitrateFloorFps));
+		gRecordingAdaptiveMinFramerate = min(gRecordingAdaptiveMinFramerate, gRecordingAdaptiveMaxFramerate);
+	gRecordingAdaptiveFramerate = gRecordingAdaptiveMaxFramerate;
+	}
+	else
+	{
+		gRecordingAdaptiveMaxFramerate = 0;
+		gRecordingAdaptiveMinFramerate = 0;
+		gRecordingAdaptiveFramerate = 0;
+	}
+
+	EncoderConfig EncConfig =
+	{
+		.Width = gCapture.Rect.right - gCapture.Rect.left,
+		.Height = gCapture.Rect.bottom - gCapture.Rect.top,
+		.FramerateNum = FramerateNum,
+		.FramerateDen = FramerateDen,
+		.Config = &gConfig,
+	};
+	BOOL StartedSystemAudio = FALSE;
+	BOOL StartedMicrophone = FALSE;
+	BOOL AnyAudioRequested = gConfig.CaptureAudio || gConfig.CaptureMicrophone;
+	BOOL AnyAudioStarted = FALSE;
+	ZeroMemory(&gAudio, sizeof(gAudio));
+	ZeroMemory(&gMicAudio, sizeof(gMicAudio));
+
+	if (AnyAudioRequested)
+	{
+#if CAMSTUDIO_ENABLE_DUAL_TRACK
+		BOOL EnableDualMicTrack = gConfig.AudioMixMode == CONFIG_AUDIO_MIX_DUAL;
+#else
+		BOOL EnableDualMicTrack = FALSE;
+#endif
+
+		if (gConfig.CaptureAudio)
+		{
+			HWND ApplicationWindow = gConfig.ApplicationLocalAudio && AudioCapture_CanCaptureApplicationLocal() ? Window : NULL;
+			if (!AudioCapture_Start(&gAudio, ApplicationWindow))
+			{
+				ShowNotification(L"Cannot capture audio!", L"Cannot Start Recording", NIIF_WARNING);
+				ScreenCapture_Stop(&gCapture);
+				ID3D11Device_Release(Device);
+				return;
+			}
+			StartedSystemAudio = TRUE;
+			AnyAudioStarted = TRUE;
+			EncConfig.AudioFormat = gAudio.Format;
+		}
+
+		if (gConfig.CaptureMicrophone)
+		{
+			LPCWSTR MicDeviceId = (gConfig.MicrophoneDeviceId[0] != L'\0') ? gConfig.MicrophoneDeviceId : NULL;
+			const WAVEFORMATEX* MicPreferredFormat = StartedSystemAudio ? gAudio.Format : NULL;
+			if (!AudioCapture_StartMicrophone(&gMicAudio, MicDeviceId, MicPreferredFormat))
+			{
+				ShowNotification(L"Microphone capture failed.", L"Warning", NIIF_WARNING);
+				if (!StartedSystemAudio)
+				{
+					ScreenCapture_Stop(&gCapture);
+					ID3D11Device_Release(Device);
+					return;
+				}
+			}
+			else
+			{
+				StartedMicrophone = TRUE;
+				AnyAudioStarted = TRUE;
+				if (!StartedSystemAudio)
+				{
+					EncConfig.AudioFormat = gMicAudio.Format;
+				}
+			}
+		}
+
+		if (EnableDualMicTrack && StartedSystemAudio && StartedMicrophone)
+		{
+			EncConfig.CaptureMicrophone = TRUE;
+			EncConfig.MicFormat = gMicAudio.Format;
+		}
+		else
+		{
+			EncConfig.CaptureMicrophone = FALSE;
+			EncConfig.MicFormat = NULL;
+		}
+	}
+	EnterCriticalSection(&gEncoderLock);
+	BOOL StartedEncoder = Encoder_Start(&gEncoder, Device, gRecordingTempPath, &EncConfig);
+	LeaveCriticalSection(&gEncoderLock);
+	if (!StartedEncoder)
+	{
+		gRecordingTempPath[0] = 0;
+		if (AnyAudioStarted)
+		{
+			if (StartedMicrophone)
+			{
+				AudioCapture_Stop(&gMicAudio);
+				ZeroMemory(&gMicAudio, sizeof(gMicAudio));
+			}
+			if (StartedSystemAudio)
+			{
+				AudioCapture_Stop(&gAudio);
+				ZeroMemory(&gAudio, sizeof(gAudio));
+			}
+		}
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
+
+	gRecordingNextTooltip = 0;
+	gRecordingNextEncode = 0;
+	gRecordingLastFrame = 0;
+	gRecordingDroppedFrames = 0;
+	InterlockedExchange(&gVideoEncoderBusyCount, 0);
+	InterlockedExchange(&gVideoFrameEncodeBusyCount, 0);
+	InterlockedExchange(&gVideoUpdateEncodeBusyCount, 0);
+	LARGE_INTEGER RecordingStartTime;
+	QueryPerformanceCounter(&RecordingStartTime);
+	gRecordingStartTime = RecordingStartTime.QuadPart;
+	gRecordingPaused = FALSE;
+	gRecordingPauseStartTime = 0;
+	gRecordingPausedTime = 0;
+	gAudioOutputTime = 0;
+	gAudioOutputRemainder = 0;
+	ZeroMemory(&gPendingSystemAudio, sizeof(gPendingSystemAudio));
+	ZeroMemory(&gPendingMicAudio, sizeof(gPendingMicAudio));
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	gDiagFrameCallbackCount = 0;
+	gDiagFrameCallbackMaxGap = 0;
+	gDiagFrameCallbackLastTime = 0;
+	gDiagTraceNextHeartbeat = RecordingStartTime.QuadPart + gTickFreq.QuadPart;
+#endif
+	gRecordingAdaptiveWindowStart = 0;
+	gRecordingAdaptiveWindowFrames = 0;
+	gRecordingAdaptiveWindowDrops = 0;
+	ScreenCapture_Start(&gCapture, gConfig.MouseCursor, gConfig.ShowRecordingBorder);
+
+	if (HasActiveAudioCapture())
+	{
+		SetTimer(gWindow, CAMSTUDIO_AUDIO_CAPTURE_TIMER, CAMSTUDIO_AUDIO_CAPTURE_INTERVAL, NULL);
+	}
+	SetTimer(gWindow, CAMSTUDIO_VIDEO_UPDATE_TIMER, CAMSTUDIO_VIDEO_UPDATE_INTERVAL, NULL);
+
+	gRecording = TRUE;
+	UpdateTrayIcon(GetCurrentTrayIcon());
+	UpdateRecordingTrayTitle();
+	gRecordingState = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"recording.started");
+#endif
+
+	ID3D11Device_Release(Device);
+}
+
+static void StopRecording(void)
+{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.begin");
+#endif
+	BOOL WasPaused = gRecordingPaused;
+	if (WasPaused)
+	{
+		LARGE_INTEGER Time;
+		QueryPerformanceCounter(&Time);
+		gRecordingPausedTime += Time.QuadPart - gRecordingPauseStartTime;
+		gRecordingPauseStartTime = 0;
+		gRecordingPaused = FALSE;
+	}
+
+	gRecording = FALSE;
+	gRecordingStartTime = 0;
+	SetThreadExecutionState(gRecordingState);
+
+	if (HasActiveAudioCapture())
+	{
+		KillTimer(gWindow, CAMSTUDIO_AUDIO_CAPTURE_TIMER);
+		InterlockedExchange(&gAudioEncodeRequested, 0);
+	}
+
+	KillTimer(gWindow, CAMSTUDIO_VIDEO_UPDATE_TIMER);
+	InterlockedExchange(&gVideoUpdateRequested, 0);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.video_timer_stopped");
+#endif
+
+	// Stop capture callbacks first so audio drain does not compete with new video work during shutdown.
+	ScreenCapture_Stop(&gCapture);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.capture_stopped");
+	AppendStopTrace(L"stop.video_state_wait_begin");
+#endif
+	EnterCriticalSection(&gVideoEncodeLock);
+	LeaveCriticalSection(&gVideoEncodeLock);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.video_state_wait_done");
+	AppendStopTrace(L"stop.video_encoder_wait_begin");
+	AppendVideoEncoderWaitCountsTrace(L"stop.video_encoder_wait_counts");
+#endif
+	WaitForVideoEncoderIdle();
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.video_encoder_wait_done");
+#endif
+
+	if (HasActiveAudioCapture())
+	{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"stop.audio_drain_begin");
+#endif
+		EnterCriticalSection(&gAudioEncodeLock);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"stop.audio_lock_acquired");
+#endif
+		if (gAudio.RecordClient)
+		{
+			AudioCapture_Flush(&gAudio);
+		}
+		if (gMicAudio.RecordClient)
+		{
+			AudioCapture_Flush(&gMicAudio);
+		}
+		if (WasPaused)
+		{
+			DrainCapturedAudio();
+		}
+		else
+		{
+			EncodeCapturedAudio(TRUE);
+		}
+		ResetPendingCapturedAudio();
+		LeaveCriticalSection(&gAudioEncodeLock);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"stop.audio_drain_done");
+		AppendStopTrace(L"stop.diag_begin");
+		WriteCaptureDiagnosticsSidecar();
+		AppendStopTrace(L"stop.diag_done");
+#endif
+		if (gMicAudio.RecordClient)
+		{
+			AudioCapture_Stop(&gMicAudio);
+			ZeroMemory(&gMicAudio, sizeof(gMicAudio));
+		}
+		if (gAudio.RecordClient)
+		{
+			AudioCapture_Stop(&gAudio);
+			ZeroMemory(&gAudio, sizeof(gAudio));
+		}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"stop.audio_capture_stopped");
+#endif
+	}
+	EnterCriticalSection(&gVideoEncodeLock);
+	EnterCriticalSection(&gEncoderLock);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.encoder_stop_begin");
+#endif
+	Encoder_Stop(&gEncoder);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.encoder_stop_done");
+#endif
+	LeaveCriticalSection(&gEncoderLock);
+	LeaveCriticalSection(&gVideoEncodeLock);
+	if (gRecordingTempPath[0])
+	{
+		if (!MoveFileExW(gRecordingTempPath, gRecordingPath, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING))
+		{
+			WCHAR Text[512];
+			StrFormat(Text, L"Could not finalize recording name.\nTemporary file: %ls", gRecordingTempPath);
+			ShowNotification(Text, L"Warning", NIIF_WARNING);
+			StrCpyW(gRecordingPath, gRecordingTempPath);
+		}
+		gRecordingTempPath[0] = 0;
+	}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"stop.rename_done");
+#endif
+	if (gConfig.OpenFolder)
+	{
+		ShowFileInFolder(gRecordingPath);
+	}
+
+	SetWindowPos(gWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+	SetWindowLongW(gWindow, GWL_EXSTYLE, 0);
+
+	UpdateTrayIcon(GetCurrentTrayIcon());
+	UpdateTrayTitle(CAMSTUDIO_TITLE);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	DeleteStopTrace();
+#endif
+
+	if (gCliOneShot)
+	{
+		PostMessageW(gWindow, WM_CLOSE, 0, 0);
+	}
+}
+
+static ID3D11Device* CreateDevice(void)
+{
+	IDXGIAdapter* Adapter = NULL;
+
+	if (gConfig.HardwareEncoder)
+	{
+		IDXGIFactory* Factory;
+		if (SUCCEEDED(CreateDXGIFactory(&IID_IDXGIFactory, (void**)&Factory)))
+		{
+			IDXGIFactory6* Factory6;
+			if (SUCCEEDED(IDXGIFactory_QueryInterface(Factory, &IID_IDXGIFactory6, (void**)&Factory6)))
+			{
+				DXGI_GPU_PREFERENCE Preference = gConfig.HardwarePreferIntegrated ? DXGI_GPU_PREFERENCE_MINIMUM_POWER : DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+				if (FAILED(IDXGIFactory6_EnumAdapterByGpuPreference(Factory6, 0, Preference, &IID_IDXGIAdapter, &Adapter)))
+				{
+					// just to be safe
+					Adapter = NULL;
+				}
+				IDXGIFactory6_Release(Factory6);
+			}
+			IDXGIFactory_Release(Factory);
+		}
+	}
+
+	ID3D11Device* Device;
+
+	UINT flags = 0;
+#ifndef NDEBUG
+	flags |= D3D11_CREATE_DEVICE_DEBUG;
+#endif
+	// if adapter is selected then driver type must be unknown
+	D3D_DRIVER_TYPE Driver = Adapter ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE;
+	if (FAILED(D3D11CreateDevice(Adapter, Driver, NULL, flags, (D3D_FEATURE_LEVEL[]) { D3D_FEATURE_LEVEL_11_0 }, 1, D3D11_SDK_VERSION, &Device, NULL, NULL)))
+	{
+		ShowNotification(L"Cannot to create D3D11 device!", L"Error", NIIF_ERROR);
+		Device = NULL;
+	}
+	if (Adapter)
+	{
+		IDXGIAdapter_Release(Adapter);
+	}
+
+	if (flags & D3D11_CREATE_DEVICE_DEBUG)
+	{
+		ID3D11InfoQueue* Info;
+		if (SUCCEEDED(ID3D11Device_QueryInterface(Device, &IID_ID3D11InfoQueue, &Info)))
+		{
+			ID3D11InfoQueue_SetBreakOnSeverity(Info, D3D11_MESSAGE_SEVERITY_CORRUPTION, TRUE);
+			ID3D11InfoQueue_SetBreakOnSeverity(Info, D3D11_MESSAGE_SEVERITY_ERROR, TRUE);
+			ID3D11InfoQueue_Release(Info);
+		}
+	}
+
+	return Device;
+}
+
+static void CaptureWindow(void)
+{
+	HWND Window = GetForegroundWindow();
+	if (Window == NULL)
+	{
+		ShowNotification(L"No window is selected!", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	// figure out who is owner of child window if somehow child window is selected (happens for fancy winamp skins)
+	HWND Parent = GetParent(Window);
+	while (Parent != NULL)
+	{
+		Window = Parent;
+		Parent = GetParent(Window);
+	}
+
+	DWORD Affinity;
+	BOOL Success = GetWindowDisplayAffinity(Window, &Affinity);
+	Assert(Success);
+
+	if (Affinity != WDA_NONE)
+	{
+		ShowNotification(L"Window is excluded from capture!", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	LONG ExStyle = GetWindowLongW(Window, GWL_EXSTYLE);
+	if (ExStyle & WS_EX_TOOLWINDOW)
+	{
+		ShowNotification(L"Cannot capture toolbar window!", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	ID3D11Device* Device = CreateDevice();
+	if (!Device)
+	{
+		return;
+	}
+
+	if (!ScreenCapture_CreateForWindow(&gCapture, Device, Window, gConfig.OnlyClientArea, !gConfig.KeepRoundedWindowCorners))
+	{
+		ID3D11Device_Release(Device);
+		ShowNotification(L"Cannot record selected window!", L"Error", NIIF_WARNING);
+		return;
+	}
+
+	StartRecording(Device, Window);
+}
+
+static void CaptureMonitor(void)
+{
+	POINT Mouse;
+	GetCursorPos(&Mouse);
+
+	HMONITOR Monitor = MonitorFromPoint(Mouse, MONITOR_DEFAULTTONULL);
+	if (Monitor == NULL)
+	{
+		ShowNotification(L"Unknown monitor!", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	ID3D11Device* Device = CreateDevice();
+	if (!Device)
+	{
+		return;
+	}
+
+	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, Monitor, NULL))
+	{
+		ShowNotification(L"Cannot record selected monitor!", L"Error", NIIF_WARNING);
+		return;
+	}
+
+	StartRecording(Device, NULL);
+}
+
+static void CaptureRegionInit(void)
+{
+	POINT Mouse;
+	GetCursorPos(&Mouse);
+
+	HMONITOR Monitor = MonitorFromPoint(Mouse, MONITOR_DEFAULTTONULL);
+	if (Monitor == NULL)
+	{
+		ShowNotification(L"Unknown monitor!", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	MONITORINFOEXW Info = { .cbSize = sizeof(Info) };
+	GetMonitorInfoW(Monitor, (LPMONITORINFO)&Info);
+
+	HDC DeviceContext = CreateDCW(L"DISPLAY", Info.szDevice, NULL, NULL);
+	if (DeviceContext == NULL)
+	{
+		ShowNotification(L"Error getting HDC of monitor!", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	DWORD Width = Info.rcMonitor.right - Info.rcMonitor.left;
+	DWORD Height = Info.rcMonitor.bottom - Info.rcMonitor.top;
+
+	// capture image from desktop
+
+	HDC MemoryContext = CreateCompatibleDC(DeviceContext);
+	Assert(MemoryContext);
+
+	HBITMAP MemoryBitmap = CreateCompatibleBitmap(DeviceContext, Width, Height);
+	Assert(MemoryBitmap);
+
+	SelectObject(MemoryContext, MemoryBitmap);
+	BitBlt(MemoryContext, 0, 0, Width, Height, DeviceContext, 0, 0, SRCCOPY);
+
+	// prepare darkened image by doing alpha blend
+
+	HDC MemoryDarkContext = CreateCompatibleDC(DeviceContext);
+	Assert(MemoryDarkContext);
+
+	HBITMAP MemoryDarkBitmap = CreateCompatibleBitmap(DeviceContext, Width, Height);
+	Assert(MemoryDarkBitmap);
+
+	BLENDFUNCTION Blend =
+	{
+		.BlendOp = AC_SRC_OVER,
+		.SourceConstantAlpha = 0x40,
+	};
+
+	SelectObject(MemoryDarkContext, MemoryDarkBitmap);
+	AlphaBlend(MemoryDarkContext, 0, 0, Width, Height, MemoryContext, 0, 0, Width, Height, Blend);
+
+	// done
+
+	DeleteDC(DeviceContext);
+
+	gRectMonitor = Monitor;
+	gRectContext = MemoryContext;
+	gRectDarkContext = MemoryDarkContext;
+	gRectBitmap = MemoryBitmap;
+	gRectDarkBitmap = MemoryDarkBitmap;
+	gRectWidth = Width;
+	gRectHeight = Height;
+	gRectSelected = FALSE;
+	gRectResize = CAMSTUDIO_RESIZE_NONE;
+	gRectSetSize[0] = gRectSetSize[1] = 0;
+	gRectSetSizeClick = FALSE;
+
+	SetCursor(gCursorResize[CAMSTUDIO_RESIZE_NONE]);
+	SetWindowPos(gWindow, HWND_TOPMOST, Info.rcMonitor.left, Info.rcMonitor.top, Width, Height, SWP_SHOWWINDOW);
+	SetForegroundWindow(gWindow);
+	InvalidateRect(gWindow, NULL, FALSE);
+}
+
+static void CaptureRegionRelease(void)
+{
+	SetWindowPos(gWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
+	SetWindowLongW(gWindow, GWL_EXSTYLE, 0);
+
+	if (gRectContext)
+	{
+		DeleteDC(gRectContext);
+		gRectContext = NULL;
+
+		DeleteObject(gRectBitmap);
+		gRectBitmap = NULL;
+
+		DeleteDC(gRectDarkContext);
+		gRectDarkContext = NULL;
+
+		DeleteObject(gRectDarkBitmap);
+		gRectDarkBitmap = NULL;
+	}
+}
+
+static void CaptureRegionDone(void)
+{
+	SetCursor(gCursorArrow);
+	ReleaseCapture();
+
+	CaptureRegionRelease();
+}
+
+static void CaptureRegion(void)
+{
+	CaptureRegionDone();
+
+	MONITORINFO Info = { .cbSize = sizeof(Info) };
+	GetMonitorInfoW(gRectMonitor, &Info);
+
+	RECT Rect =
+	{
+		.left   = gRectSelection[0].x,
+		.right  = gRectSelection[1].x,
+		.top    = gRectSelection[0].y,
+		.bottom = gRectSelection[1].y,
+	};
+
+	LONG ExStyle = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+	SetWindowLongW(gWindow, GWL_EXSTYLE, ExStyle);
+	SetLayeredWindowAttributes(gWindow, RGB(255, 0, 255), 0, LWA_COLORKEY);
+
+	ID3D11Device* Device = CreateDevice();
+	if (!Device)
+	{
+		CaptureRegionRelease();
+		return;
+	}
+
+	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, gRectMonitor, &Rect))
+	{
+		ShowNotification(L"Cannot record monitor!", L"Error", NIIF_WARNING);
+		CaptureRegionRelease();
+		return;
+	}
+
+	StartRecording(Device, NULL);
+
+	if (gRecording)
+	{
+		int X = Info.rcMonitor.left + Rect.left - (CAMSTUDIO_RECT_BORDER + 1);
+		int Y = Info.rcMonitor.top + Rect.top - (CAMSTUDIO_RECT_BORDER + 1);
+		int W = Rect.right - Rect.left + 2 * (CAMSTUDIO_RECT_BORDER + 1);
+		int H = Rect.bottom - Rect.top + 2 * (CAMSTUDIO_RECT_BORDER + 1);
+		SetWindowPos(gWindow, HWND_TOPMOST, X, Y, W, H, SWP_SHOWWINDOW);
+		InvalidateRect(gWindow, NULL, FALSE);
+	}
+	else
+	{
+		CaptureRegionRelease();
+	}
+}
+
+static int GetPointResize(int X, int Y)
+{
+	int BorderX = GetSystemMetrics(SM_CXSIZEFRAME);
+	int BorderY = GetSystemMetrics(SM_CYSIZEFRAME);
+
+	int X0 = min(gRectSelection[0].x, gRectSelection[1].x);
+	int Y0 = min(gRectSelection[0].y, gRectSelection[1].y);
+	int X1 = max(gRectSelection[0].x, gRectSelection[1].x);
+	int Y1 = max(gRectSelection[0].y, gRectSelection[1].y);
+
+	POINT P = { X, Y };
+
+	RECT TL = { X0 - BorderX, Y0 - BorderY, X0 + BorderX, Y0 + BorderY };
+	if (PtInRect(&TL, P)) return CAMSTUDIO_RESIZE_TL;
+
+	RECT TR = { X1 - BorderX, Y0 - BorderY, X1 + BorderX, Y0 + BorderY };
+	if (PtInRect(&TR, P)) return CAMSTUDIO_RESIZE_TR;
+
+	RECT BL = { X0 - BorderX, Y1 - BorderY, X0 + BorderX, Y1 + BorderY };
+	if (PtInRect(&BL, P)) return CAMSTUDIO_RESIZE_BL;
+
+	RECT BR = { X1 - BorderX, Y1 - BorderY, X1 + BorderX, Y1 + BorderY };
+	if (PtInRect(&BR, P)) return CAMSTUDIO_RESIZE_BR;
+
+	RECT T = { X0, Y0 - BorderY, X1, Y0 + BorderY };
+	if (PtInRect(&T, P)) return CAMSTUDIO_RESIZE_T;
+
+	RECT B = { X0, Y1 - BorderY, X1, Y1 + BorderY };
+	if (PtInRect(&B, P)) return CAMSTUDIO_RESIZE_B;
+
+	RECT L = { X0 - BorderX, Y0, X0 + BorderX, Y1 };
+	if (PtInRect(&L, P)) return CAMSTUDIO_RESIZE_L;
+
+	RECT R = { X1 - BorderX, Y0, X1 + BorderX, Y1 };
+	if (PtInRect(&R, P)) return CAMSTUDIO_RESIZE_R;
+
+	RECT M = { X0, Y0, X1, Y1 };
+	if (PtInRect(&M, P)) return CAMSTUDIO_RESIZE_M;
+
+	return CAMSTUDIO_RESIZE_NONE;
+}
+
+static LPCWSTR CaptureHotkeyName(DWORD Hotkey)
+{
+	switch (Hotkey)
+	{
+	case HOT_RECORD_WINDOW: return L"window";
+	case HOT_RECORD_MONITOR: return L"monitor";
+	case HOT_RECORD_REGION: return L"region";
+	default: return L"capture";
+	}
+}
+
+static HMONITOR GetStartDelayMonitor(DWORD Hotkey)
+{
+	if (Hotkey == HOT_RECORD_WINDOW)
+	{
+		HWND Window = GetForegroundWindow();
+		if (Window)
+		{
+			HMONITOR Monitor = MonitorFromWindow(Window, MONITOR_DEFAULTTONULL);
+			if (Monitor)
+			{
+				return Monitor;
+			}
+		}
+	}
+
+	POINT Mouse;
+	GetCursorPos(&Mouse);
+	HMONITOR Monitor = MonitorFromPoint(Mouse, MONITOR_DEFAULTTONULL);
+	if (!Monitor)
+	{
+		Monitor = MonitorFromPoint((POINT) { 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+	}
+	return Monitor;
+}
+
+static void HideStartDelayOverlay(void)
+{
+	if (!gStartDelayOverlayVisible)
+	{
+		return;
+	}
+
+	gStartDelayOverlayVisible = FALSE;
+	SetWindowPos(gWindow, HWND_NOTOPMOST, 0, 0, 0, 0,
+		SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+	SetWindowLongW(gWindow, GWL_EXSTYLE, 0);
+}
+
+static void ShowStartDelayOverlay(DWORD Hotkey)
+{
+	if (!gConfig.ShowStartCountdownOverlay)
+	{
+		return;
+	}
+
+	HMONITOR Monitor = GetStartDelayMonitor(Hotkey);
+	if (!Monitor)
+	{
+		return;
+	}
+
+	MONITORINFO Info = { .cbSize = sizeof(Info) };
+	if (!GetMonitorInfoW(Monitor, &Info))
+	{
+		return;
+	}
+
+	gStartDelayOverlayVisible = TRUE;
+	LONG ExStyle = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+	SetWindowLongW(gWindow, GWL_EXSTYLE, ExStyle);
+	SetLayeredWindowAttributes(gWindow, 0, 216, LWA_ALPHA);
+
+	int Width = Info.rcMonitor.right - Info.rcMonitor.left;
+	int Height = Info.rcMonitor.bottom - Info.rcMonitor.top;
+	SetWindowPos(gWindow, HWND_TOPMOST, Info.rcMonitor.left, Info.rcMonitor.top, Width, Height,
+		SWP_SHOWWINDOW | SWP_NOACTIVATE);
+	InvalidateRect(gWindow, NULL, FALSE);
+}
+
+static void ExecuteCaptureHotkey(DWORD Hotkey)
+{
+	gRecordingStarted = TRUE;
+	if (Hotkey == HOT_RECORD_WINDOW)
+	{
+		CaptureWindow();
+	}
+	else if (Hotkey == HOT_RECORD_MONITOR)
+	{
+		CaptureMonitor();
+	}
+	else if (Hotkey == HOT_RECORD_REGION)
+	{
+		CaptureRegionInit();
+	}
+	gRecordingStarted = FALSE;
+}
+
+static void CancelDelayedCapture(void)
+{
+	if (gPendingCaptureHotkey || gStartDelayOverlayVisible)
+	{
+		gPendingCaptureHotkey = 0;
+		gStartDelayRemaining = 0;
+		KillTimer(gWindow, CAMSTUDIO_START_DELAY_TIMER);
+		HideStartDelayOverlay();
+		UpdateTrayTitle(CAMSTUDIO_TITLE);
+	}
+}
+
+static void StartCaptureOrDelay(DWORD Hotkey)
+{
+	DWORD Delay = min(5, gConfig.StartDelaySec);
+	if (Delay == 0)
+	{
+		ExecuteCaptureHotkey(Hotkey);
+		return;
+	}
+
+	gPendingCaptureHotkey = Hotkey;
+	gStartDelayRemaining = Delay;
+	SetTimer(gWindow, CAMSTUDIO_START_DELAY_TIMER, CAMSTUDIO_START_DELAY_INTERVAL, NULL);
+	ShowStartDelayOverlay(Hotkey);
+
+	WCHAR Text[128];
+	StrFormat(Text, L"Starting %ls capture in %u...", CaptureHotkeyName(Hotkey), Delay);
+	UpdateTrayTitle(Text);
+}
+
+static void ShowHotkeyConflictMessage(void)
+{
+	WCHAR Text[512];
+	if (gHotkeyRegisterErrors[0])
+	{
+		StrFormat(Text,
+			L"Cannot register CamStudio keyboard shortcuts.\nConflicting keys: %ls\nPlease adjust these shortcuts in Settings.",
+			gHotkeyRegisterErrors);
+	}
+	else
+	{
+		StrCpyW(Text, L"Cannot register CamStudio keyboard shortcuts.\nPlease adjust the settings.");
+	}
+	MessageBoxW(NULL, Text, CAMSTUDIO_TITLE, MB_ICONEXCLAMATION);
+}
+
+static BOOL RegisterConfiguredHotkey(int HotkeyId, DWORD Shortcut, LPCWSTR Name)
+{
+	if (Shortcut == 0)
+	{
+		return TRUE;
+	}
+
+	if (RegisterHotKey(gWindow, HotkeyId, HOT_GET_MOD(Shortcut), HOT_GET_KEY(Shortcut)))
+	{
+		return TRUE;
+	}
+
+	if (gHotkeyRegisterErrors[0] != 0)
+	{
+		StrCatW(gHotkeyRegisterErrors, L", ");
+	}
+	StrCatW(gHotkeyRegisterErrors, Name);
+	return FALSE;
+}
+
+void DisableHotKeys(void)
+{
+	UnregisterHotKey(gWindow, HOT_RECORD_MONITOR);
+	UnregisterHotKey(gWindow, HOT_RECORD_WINDOW);
+	UnregisterHotKey(gWindow, HOT_RECORD_REGION);
+	UnregisterHotKey(gWindow, HOT_RECORD_PAUSE);
+}
+
+BOOL EnableHotKeys(void)
+{
+	BOOL Success = TRUE;
+	gHotkeyRegisterErrors[0] = 0;
+	Success = RegisterConfiguredHotkey(HOT_RECORD_MONITOR, gConfig.ShortcutMonitor, L"Capture Monitor") && Success;
+	Success = RegisterConfiguredHotkey(HOT_RECORD_WINDOW, gConfig.ShortcutWindow, L"Capture Window") && Success;
+	Success = RegisterConfiguredHotkey(HOT_RECORD_REGION, gConfig.ShortcutRegion, L"Capture Region") && Success;
+	Success = RegisterConfiguredHotkey(HOT_RECORD_PAUSE, gConfig.ShortcutPause, L"Pause / Resume") && Success;
+	return Success;
+}
+
+static void AdjustRectSizeMultipleOf2(int Adjust, int Ref)
+{
+	int W = gRectSelection[Ref].x - gRectSelection[Adjust].x;
+	W = (W + (W > 0)) & ~1;
+	gRectSelection[Adjust].x = gRectSelection[Ref].x - W;
+
+	int H = gRectSelection[Ref].y - gRectSelection[Adjust].y;
+	H = (H + (H > 0)) & ~1;
+	gRectSelection[Adjust].y = gRectSelection[Ref].y - H;
+}
+
+static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
+{
+	if (Message == WM_CREATE)
+	{
+		HR(BufferedPaintInit());
+		AddTrayIcon(Window);
+		return 0;
+	}
+	else if (Message == WM_DESTROY)
+	{
+		CancelDelayedCapture();
+		if (gRecording)
+		{
+			StopRecording();
+		}
+		gAudioEncodeThreadStop = TRUE;
+		gVideoUpdateThreadStop = TRUE;
+		if (gAudioEncodeEvent)
+		{
+			SetEvent(gAudioEncodeEvent);
+		}
+		if (gVideoUpdateEvent)
+		{
+			SetEvent(gVideoUpdateEvent);
+		}
+		if (gAudioEncodeThread)
+		{
+			WaitForSingleObject(gAudioEncodeThread, INFINITE);
+			CloseHandle(gAudioEncodeThread);
+			gAudioEncodeThread = NULL;
+		}
+		if (gVideoUpdateThread)
+		{
+			WaitForSingleObject(gVideoUpdateThread, INFINITE);
+			CloseHandle(gVideoUpdateThread);
+			gVideoUpdateThread = NULL;
+		}
+		if (gAudioEncodeEvent)
+		{
+			CloseHandle(gAudioEncodeEvent);
+			gAudioEncodeEvent = NULL;
+		}
+		if (gVideoUpdateEvent)
+		{
+			CloseHandle(gVideoUpdateEvent);
+			gVideoUpdateEvent = NULL;
+		}
+		DeleteCriticalSection(&gAudioEncodeLock);
+		DeleteCriticalSection(&gVideoEncodeLock);
+		DeleteCriticalSection(&gEncoderLock);
+		RemoveTrayIcon(Window);
+		PostQuitMessage(0);
+		return 0;
+	}
+	else if (Message == WM_CLOSE)
+	{
+		if (gRectContext)
+		{
+			CaptureRegionDone();
+			return 0;
+		}
+		DestroyWindow(Window);
+		return 0;
+	}
+	else if (Message == WM_ACTIVATEAPP)
+	{
+		if (gRectContext)
+		{
+			if (WParam == FALSE)
+			{
+				CaptureRegionDone();
+				return 0;
+			}
+		}
+	}
+	else if (Message == WM_KEYDOWN)
+	{
+		if (gRectContext)
+		{
+			if (WParam == VK_ESCAPE)
+			{
+				CaptureRegionDone();
+				return 0;
+			}
+			else if (WParam == VK_RETURN)
+			{
+				if (gRectSelected)
+				{
+					CaptureRegion();
+				}
+				return 0;
+			}
+		}
+	}
+	else if (Message == WM_LBUTTONDOWN)
+	{
+		if (gRectContext)
+		{
+			if (gRectSetSize[0])
+			{
+				gRectSetSizeClick = TRUE;
+				gRectSelection[1].x = gRectSelection[0].x + gRectSetSize[0];
+				gRectSelection[1].y = gRectSelection[0].y + gRectSetSize[1];
+				InvalidateRect(Window, NULL, FALSE);
+			}
+			else
+			{
+				int X = GET_X_LPARAM(LParam);
+				int Y = GET_Y_LPARAM(LParam);
+
+				int Resize = gRectSelected ? GetPointResize(X, Y) : CAMSTUDIO_RESIZE_NONE;
+				if (Resize == CAMSTUDIO_RESIZE_NONE)
+				{
+					// inital rectangle will be empty
+					gRectSelection[0].x = gRectSelection[1].x = X;
+					gRectSelection[0].y = gRectSelection[1].y = Y;
+					gRectSelected = FALSE;
+
+					InvalidateRect(Window, NULL, FALSE);
+				}
+				else
+				{
+					// resizing direction
+					gRectMousePos = (POINT){ X, Y };
+				}
+
+				gRectResize = Resize;
+				SetCapture(Window);
+			}
+			return 0;
+		}
+	}
+	else if (Message == WM_LBUTTONUP)
+	{
+		if (gRectContext)
+		{
+			if (gRectSetSizeClick)
+			{
+				gRectSetSizeClick = FALSE;
+			}
+			else
+			{
+				if (gRectSelected)
+				{
+					// fix the selected rectangle coordinates, so next resizing starts on the correct side
+					int X0 = min(gRectSelection[0].x, gRectSelection[1].x);
+					int Y0 = min(gRectSelection[0].y, gRectSelection[1].y);
+					int X1 = max(gRectSelection[0].x, gRectSelection[1].x);
+					int Y1 = max(gRectSelection[0].y, gRectSelection[1].y);
+					gRectSelection[0] = (POINT){ X0, Y0 };
+					gRectSelection[1] = (POINT){ X1, Y1 };
+				}
+				ReleaseCapture();
+			}
+			return 0;
+		}
+	}
+	else if (Message == WM_MOUSEMOVE)
+	{
+		if (gRectContext)
+		{
+			int X = GET_X_LPARAM(LParam);
+			int Y = GET_Y_LPARAM(LParam);
+
+			if (gRectSetSize[0])
+			{
+				SetCursor(gCursorClick);
+				InvalidateRect(Window, NULL, FALSE);
+			}
+			else if (gRectSetSizeClick)
+			{
+				InvalidateRect(Window, NULL, FALSE);
+			}
+			else if (WParam & MK_LBUTTON)
+			{
+				BOOL Update = FALSE;
+
+				if (gRectResize == CAMSTUDIO_RESIZE_TL || gRectResize == CAMSTUDIO_RESIZE_L || gRectResize == CAMSTUDIO_RESIZE_BL)
+				{
+					// left moved
+					gRectSelection[0].x = X;
+					AdjustRectSizeMultipleOf2(0, 1);
+					Update = TRUE;
+				}
+				else if (gRectResize == CAMSTUDIO_RESIZE_TR || gRectResize == CAMSTUDIO_RESIZE_R || gRectResize == CAMSTUDIO_RESIZE_BR)
+				{
+					// right moved
+					gRectSelection[1].x = X;
+					AdjustRectSizeMultipleOf2(1, 0);
+					Update = TRUE;
+				}
+
+				if (gRectResize == CAMSTUDIO_RESIZE_TL || gRectResize == CAMSTUDIO_RESIZE_T || gRectResize == CAMSTUDIO_RESIZE_TR)
+				{
+					// top moved
+					gRectSelection[0].y = Y;
+					AdjustRectSizeMultipleOf2(0, 1);
+					Update = TRUE;
+				}
+				else if (gRectResize == CAMSTUDIO_RESIZE_BL || gRectResize == CAMSTUDIO_RESIZE_B || gRectResize == CAMSTUDIO_RESIZE_BR)
+				{
+					// bottom moved
+					gRectSelection[1].y = Y;
+					AdjustRectSizeMultipleOf2(1, 0);
+					Update = TRUE;
+				}
+
+				if (gRectResize == CAMSTUDIO_RESIZE_M)
+				{
+					// if moving whole rectangle update both
+					int DX = X - gRectMousePos.x;
+					int DY = Y - gRectMousePos.y;
+					gRectMousePos = (POINT){ X, Y };
+
+					gRectSelection[0].x += DX;
+					gRectSelection[0].y += DY;
+					gRectSelection[1].x += DX;
+					gRectSelection[1].y += DY;
+
+					Update = TRUE;
+				}
+				else if (gRectResize == CAMSTUDIO_RESIZE_NONE)
+				{
+					// no resize means we're selecting initial rectangle
+					gRectSelection[1].x = X;
+					gRectSelection[1].y = Y;
+					AdjustRectSizeMultipleOf2(1, 0);
+					if (gRectSelection[0].x != gRectSelection[1].x && gRectSelection[0].y != gRectSelection[1].y)
+					{
+						// when we have non-zero size rectangle, we're good with initial stage
+						gRectSelected = TRUE;
+						Update = TRUE;
+					}
+				}
+
+				if (Update)
+				{
+					InvalidateRect(Window, NULL, FALSE);
+				}
+			}
+			else
+			{
+				int Resize = gRectSelected ? GetPointResize(X, Y) : CAMSTUDIO_RESIZE_NONE;
+				SetCursor(gCursorResize[Resize]);
+
+				if (Resize == CAMSTUDIO_RESIZE_NONE)
+				{
+					// in case hovering over resize text
+					InvalidateRect(Window, NULL, FALSE);
+				}
+			}
+
+			return 0;
+		}
+	}
+	else if (Message == WM_TIMER)
+	{
+		if (WParam == CAMSTUDIO_START_DELAY_TIMER)
+		{
+			if (gPendingCaptureHotkey && !gRecording)
+			{
+				if (gStartDelayRemaining > 0)
+				{
+					gStartDelayRemaining--;
+				}
+
+				if (gStartDelayRemaining == 0)
+				{
+					DWORD Hotkey = gPendingCaptureHotkey;
+					CancelDelayedCapture();
+					ExecuteCaptureHotkey(Hotkey);
+				}
+				else
+				{
+					WCHAR Text[128];
+					StrFormat(Text, L"Starting %ls capture in %u...", CaptureHotkeyName(gPendingCaptureHotkey), gStartDelayRemaining);
+					UpdateTrayTitle(Text);
+					if (gStartDelayOverlayVisible)
+					{
+						InvalidateRect(gWindow, NULL, FALSE);
+					}
+				}
+			}
+			else
+			{
+				CancelDelayedCapture();
+			}
+			return 0;
+		}
+
+		if (gRecording)
+		{
+			if (WParam == CAMSTUDIO_AUDIO_CAPTURE_TIMER)
+			{
+				InterlockedExchange(&gAudioEncodeRequested, 1);
+				SetEvent(gAudioEncodeEvent);
+				return 0;
+			}
+			else if (WParam == CAMSTUDIO_VIDEO_UPDATE_TIMER)
+			{
+				if (!gRecordingPaused)
+				{
+					LARGE_INTEGER Time;
+					QueryPerformanceCounter(&Time);
+					UINT64 RecordingTime = AdjustRecordingTime(Time.QuadPart);
+					InterlockedExchange(&gVideoUpdateRequested, 1);
+					if (gVideoUpdateEvent)
+					{
+						SetEvent(gVideoUpdateEvent);
+					}
+
+					// Frame callbacks can stall for long periods (e.g. overlay/protected video);
+					// keep timed recording limits enforced by wall-clock time as a fallback.
+					if (gConfig.EnableLimitLength && gRecordingStartTime != 0)
+					{
+						UINT64 LengthLimit = (UINT64)gConfig.LimitLength * gTickFreq.QuadPart;
+						if (RecordingTime >= gRecordingStartTime && RecordingTime - gRecordingStartTime >= LengthLimit)
+						{
+							PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+						}
+					}
+				}
+				return 0;
+			}
+		}
+	}
+	else if (Message == WM_POWERBROADCAST)
+	{
+		if (WParam == PBT_APMQUERYSUSPEND)
+		{
+			if (gRecording)
+			{
+				if (LParam & 1)
+				{
+					// reject request to suspend when recording
+					return BROADCAST_QUERY_DENY;
+				}
+				else
+				{
+					// if cannot prevent suspend, need to stop recording
+					StopRecording();
+				}
+			}
+			else
+			{
+				// allow to suspend when not recording
+			}
+		}
+		return TRUE;
+	}
+	else if (Message == WM_CAMSTUDIO_COMMAND)
+	{
+		if (LOWORD(LParam) == WM_RBUTTONUP)
+		{
+			HMENU Menu = CreatePopupMenu();
+			Assert(Menu);
+
+			AppendMenuW(Menu, MF_STRING, CMD_CAMSTUDIO, CAMSTUDIO_TITLE);
+			AppendMenuW(Menu, MF_SEPARATOR, 0, NULL);
+			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_SETTINGS, L"Settings");
+			AppendMenuW(Menu, MF_STRING, CMD_DONATE, L"Donate");
+			AppendMenuW(Menu, MF_STRING, CMD_QUIT, L"Exit");
+
+			POINT Mouse;
+			GetCursorPos(&Mouse);
+
+			SetForegroundWindow(Window);
+			int Command = TrackPopupMenu(Menu, TPM_RETURNCMD | TPM_NONOTIFY, Mouse.x, Mouse.y, 0, Window, NULL);
+			if (Command == CMD_CAMSTUDIO)
+			{
+				ShellExecuteW(NULL, L"open", CAMSTUDIO_URL, NULL, NULL, SW_SHOWNORMAL);
+			}
+			else if (Command == CMD_QUIT)
+			{
+				DestroyWindow(Window);
+			}
+			else if (Command == CMD_SETTINGS)
+			{
+				if (Config_ShowDialog(&gConfig))
+				{
+					Config_Save(&gConfig, gConfigPath);
+					DisableHotKeys();
+					if (!EnableHotKeys())
+					{
+						ShowHotkeyConflictMessage();
+					}
+				}
+			}
+			else if (Command == CMD_DONATE)
+			{
+				Config_ShowDonateDialog(Window);
+			}
+
+			DestroyMenu(Menu);
+		}
+		else if (LOWORD(LParam) == WM_LBUTTONDBLCLK)
+		{
+			if (!gRecording)
+			{
+				if (Config_ShowDialog(&gConfig))
+				{
+					Config_Save(&gConfig, gConfigPath);
+					DisableHotKeys();
+					if (!EnableHotKeys())
+					{
+						ShowHotkeyConflictMessage();
+					}
+				}
+			}
+		}
+		else if (LOWORD(LParam) == NIN_BALLOONUSERCLICK)
+		{
+			// TODO: no idea how to prevent this happening for right-click on tray icon...
+			ShowFileInFolder(gRecordingPath);
+		}
+		return 0;
+	}
+	else if (Message == WM_HOTKEY)
+	{
+		if (gRecording)
+		{
+			if (WParam == HOT_RECORD_PAUSE)
+			{
+				TogglePauseRecording();
+			}
+			else
+			{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+				AppendStopTrace(L"message.hotkey_stop");
+#endif
+				PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+			}
+		}
+		else if (!gRecordingStarted)
+		{
+			if (gPendingCaptureHotkey)
+			{
+				CancelDelayedCapture();
+				return 0;
+			}
+
+			if (gRectContext == NULL)
+			{
+				if (WParam == HOT_RECORD_WINDOW || WParam == HOT_RECORD_MONITOR || WParam == HOT_RECORD_REGION)
+				{
+					StartCaptureOrDelay((DWORD)WParam);
+				}
+			}
+		}
+		return 0;
+	}
+	else if (Message == WM_CAMSTUDIO_TRAY_TITLE)
+	{
+		if (gRecording)
+		{
+			return 0;
+		}
+		return 0;
+	}
+	else if (Message == WM_CAMSTUDIO_STOP_CAPTURE)
+	{
+		if (gRecording)
+		{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+			AppendStopTrace(L"message.stop_capture");
+#endif
+			StopRecording();
+		}
+		return 0;
+	}
+	else if (Message == WM_CAMSTUDIO_ALREADY_RUNNING)
+	{
+		ShowNotification(L"CamStudio is already running!", NULL, NIIF_INFO);
+		return 0;
+	}
+	else if (Message == WM_TASKBARCREATED)
+	{
+		// in case taskbar was re-created (explorer.exe crashed) add our icon back
+		AddTrayIcon(Window);
+		return 0;
+	}
+	else if (Message == WM_ERASEBKGND)
+	{
+		return 1;
+	}
+	else if (Message == WM_PAINT)
+	{
+		PAINTSTRUCT Paint;
+		HDC PaintContext = BeginPaint(Window, &Paint);
+
+		HDC Context;
+		HPAINTBUFFER BufferedPaint = BeginBufferedPaint(PaintContext, &Paint.rcPaint, BPBF_COMPATIBLEBITMAP, NULL, &Context);
+		if (BufferedPaint)
+		{
+			if (gRectContext)
+			{
+				{
+					int X = Paint.rcPaint.left;
+					int Y = Paint.rcPaint.top;
+					int W = Paint.rcPaint.right - Paint.rcPaint.left;
+					int H = Paint.rcPaint.bottom - Paint.rcPaint.top;
+
+					// draw darkened screenshot
+					BitBlt(Context, X, Y, W, H, gRectDarkContext, X, Y, SRCCOPY);
+				}
+
+				if (gRectSelected)
+				{
+					// draw selected rectangle
+					int X0 = min(gRectSelection[0].x, gRectSelection[1].x);
+					int Y0 = min(gRectSelection[0].y, gRectSelection[1].y);
+					int X1 = max(gRectSelection[0].x, gRectSelection[1].x);
+					int Y1 = max(gRectSelection[0].y, gRectSelection[1].y);
+					BitBlt(Context, X0, Y0, X1 - X0, Y1 - Y0, gRectContext, X0, Y0, SRCCOPY);
+
+					RECT Rect = { X0 - 1, Y0 - 1, X1 + 1, Y1 + 1 };
+					FrameRect(Context, &Rect, GetStockObject(WHITE_BRUSH));
+
+					WCHAR Text[128];
+					int TextLength = StrFormat(Text, L"%d x %d", X1 - X0, Y1 - Y0);
+
+					SelectObject(Context, gFontBold);
+					SetTextAlign(Context, TA_TOP | TA_RIGHT);
+					SetTextColor(Context, RGB(255, 255, 255));
+					SetBkMode(Context, TRANSPARENT);
+					ExtTextOutW(Context, X1, Y1, 0, NULL, Text, TextLength, NULL);
+
+					SelectObject(Context, gFontBold);
+					SetTextAlign(Context, TA_BOTTOM | TA_LEFT);
+					SetTextColor(Context, RGB(255, 255, 255));
+
+					const WCHAR TextResize[] = L"Resize:  ";
+
+					SIZE Size;
+					GetTextExtentPoint32W(Context, TextResize, _countof(TextResize) - 1, &Size);
+					ExtTextOutW(Context, X0, Y0, 0, NULL, TextResize, _countof(TextResize) - 1, NULL);
+
+					int X = X0;
+					SelectObject(Context, gFont);
+
+					POINT CursorPos;
+					GetCursorPos(&CursorPos);
+					ScreenToClient(Window, &CursorPos);
+
+					gRectSetSize[0] = gRectSetSize[1] = 0;
+
+					int Sizes[][2] = { { 800, 600 }, { 1280, 720 }, { 1920, 1080 }, { 2560, 1440 } };
+					for (int i=0; i<_countof(Sizes); i++)
+					{
+						X += Size.cx;
+
+						TextLength = StrFormat(Text, L"%dx%d  ", Sizes[i][0], Sizes[i][1]);
+						GetTextExtentPoint32W(Context, Text, TextLength, &Size);
+
+						RECT Rect = { X, Y0 - Size.cy, X + Size.cx, Y0 };
+						BOOL Hovering = PtInRect(&Rect, CursorPos);
+						SetTextColor(Context, Hovering ? RGB(255, 255, 255) : RGB(192, 192, 192));
+						ExtTextOutW(Context, X, Y0, 0, NULL, Text, TextLength, NULL);
+
+						if (Hovering)
+						{
+							gRectSetSize[0] = Sizes[i][0];
+							gRectSetSize[1] = Sizes[i][1];
+							SetCursor(gCursorClick);
+						}
+					}
+				}
+				else
+				{
+					// draw initial message when no rectangle is selected
+					SelectObject(Context, gFont);
+					SelectObject(Context, GetStockObject(DC_PEN));
+					SelectObject(Context, GetStockObject(DC_BRUSH));
+
+					const WCHAR Line1[] = L"Select region with the mouse and press ENTER to start capture.";
+					const WCHAR Line2[] = L"Press ESC to cancel.";
+
+					const WCHAR* Lines[] = { Line1, Line2 };
+					const int LineLengths[] = { _countof(Line1) - 1, _countof(Line2) - 1 };
+					int Widths[_countof(Lines)];
+					int Height;
+
+					int TotalWidth = 0;
+					int TotalHeight = 0;
+					for (int i = 0; i < _countof(Lines); i++)
+					{
+						SIZE Size;
+						GetTextExtentPoint32W(Context, Lines[i], LineLengths[i], &Size);
+						Widths[i] = Size.cx;
+						Height = Size.cy;
+						TotalWidth = max(TotalWidth, Size.cx);
+						TotalHeight += Size.cy;
+					}
+					TotalWidth += 2 * Height;
+					TotalHeight += Height;
+
+					int MsgX = (gRectWidth - TotalWidth) / 2;
+					int MsgY = (gRectHeight - TotalHeight) / 2;
+
+					SetDCPenColor(Context, RGB(255, 255, 255));
+					SetDCBrushColor(Context, RGB(0, 0, 128));
+					Rectangle(Context, MsgX, MsgY, MsgX + TotalWidth, MsgY + TotalHeight);
+
+					SetTextAlign(Context, TA_TOP | TA_CENTER);
+					SetTextColor(Context, RGB(255, 255, 0));
+					SetBkMode(Context, TRANSPARENT);
+					int Y = MsgY + Height / 2;
+					int X = gRectWidth / 2;
+					for (int i = 0; i < _countof(Lines); i++)
+					{
+						ExtTextOutW(Context, X, Y, 0, NULL, Lines[i], LineLengths[i], NULL);
+						Y += Height;
+					}
+				}
+			}
+			else
+			{
+				if (gStartDelayOverlayVisible && gStartDelayRemaining > 0)
+				{
+					RECT Rect;
+					GetClientRect(Window, &Rect);
+					FillRect(Context, &Rect, GetStockObject(BLACK_BRUSH));
+
+					SetBkMode(Context, TRANSPARENT);
+
+					int Side = min(Rect.right - Rect.left, Rect.bottom - Rect.top);
+					int NumberSize = max(72, Side / 3);
+					int HeaderSize = max(28, NumberSize / 7);
+					int HintSize = max(22, NumberSize / 9);
+					HFONT NumberFont = CreateFontW(-NumberSize, 0, 0, 0, FW_BOLD,
+						FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+						CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+					HFONT HeaderFont = CreateFontW(-HeaderSize, 0, 0, 0, FW_BOLD,
+						FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+						CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+					HFONT HintFont = CreateFontW(-HintSize, 0, 0, 0, FW_SEMIBOLD,
+						FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+						CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+					Assert(NumberFont);
+					Assert(HeaderFont);
+					Assert(HintFont);
+
+					WCHAR Countdown[16];
+					StrFormat(Countdown, L"%u", gStartDelayRemaining);
+					int CenterY = Rect.top + (Rect.bottom - Rect.top) / 2;
+					int HeaderGap = max(18, HeaderSize / 2);
+					int HintGap = max(18, HintSize / 2);
+
+					RECT HeaderRect = Rect;
+					HeaderRect.bottom = CenterY - NumberSize / 2 - HeaderGap;
+					HGDIOBJ OldFont = SelectObject(Context, HeaderFont);
+					SetTextColor(Context, RGB(255, 235, 96));
+					DrawTextW(Context, L"Recording starts in", -1, &HeaderRect, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
+					SelectObject(Context, OldFont);
+
+					RECT NumberRect = Rect;
+					OldFont = SelectObject(Context, NumberFont);
+					SetTextColor(Context, RGB(255, 255, 255));
+					DrawTextW(Context, Countdown, -1, &NumberRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+					SelectObject(Context, OldFont);
+
+					RECT HintRect = Rect;
+					HintRect.top = CenterY + NumberSize / 2 + HintGap;
+					OldFont = SelectObject(Context, HintFont);
+					SetTextColor(Context, RGB(224, 224, 224));
+					DrawTextW(Context, L"Press capture hotkey again to cancel", -1, &HintRect, DT_CENTER | DT_TOP | DT_SINGLELINE);
+					SelectObject(Context, OldFont);
+
+					DeleteObject(NumberFont);
+					DeleteObject(HeaderFont);
+					DeleteObject(HintFont);
+				}
+				else
+				{
+					RECT Rect;
+					GetClientRect(Window, &Rect);
+
+					HBRUSH BorderBrush = CreateSolidBrush(RGB(255, 255, 0));
+					Assert(BorderBrush);
+					FillRect(Context, &Rect, BorderBrush);
+					DeleteObject(BorderBrush);
+
+					Rect.left += CAMSTUDIO_RECT_BORDER;
+					Rect.top += CAMSTUDIO_RECT_BORDER;
+					Rect.right -= CAMSTUDIO_RECT_BORDER;
+					Rect.bottom -= CAMSTUDIO_RECT_BORDER;
+
+					HBRUSH ColorKeyBrush = CreateSolidBrush(RGB(255, 0, 255));
+					Assert(ColorKeyBrush);
+					FillRect(Context, &Rect, ColorKeyBrush);
+					DeleteObject(ColorKeyBrush);
+
+					FrameRect(Context, &Rect, GetStockObject(BLACK_BRUSH));
+				}
+			}
+
+			EndBufferedPaint(BufferedPaint, TRUE);
+		}
+
+		EndPaint(Window, &Paint);
+		return 0;
+	}
+
+	return DefWindowProcW(Window, Message, WParam, LParam);
+}
+
+static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
+{
+	if (Frame == NULL)
+	{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"frame.null");
+#endif
+		PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+		return true;
+	}
+
+	if (!gRecording)
+	{
+		return true;
+	}
+
+	UINT64 FrameTime;
+	BOOL DoEncode = TRUE;
+	BOOL TrackAdaptive = FALSE;
+	DWORD LimitFramerate;
+
+	EnterCriticalSection(&gVideoEncodeLock);
+	if (!gRecording || gRecordingPaused)
+	{
+		LeaveCriticalSection(&gVideoEncodeLock);
+		return true;
+	}
+
+	FrameTime = AdjustRecordingTime(Frame->Time);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	if (gDiagFrameCallbackLastTime != 0 && FrameTime > gDiagFrameCallbackLastTime)
+	{
+		UINT64 Gap = FrameTime - gDiagFrameCallbackLastTime;
+		if (Gap > gDiagFrameCallbackMaxGap)
+		{
+			gDiagFrameCallbackMaxGap = Gap;
+		}
+	}
+	gDiagFrameCallbackLastTime = FrameTime;
+	gDiagFrameCallbackCount++;
+#endif
+
+	ApplyAudioPressureGovernor();
+
+	LimitFramerate = gRecordingLimitFramerate;
+	if (gConfig.EnableAdaptiveGovernor && gRecordingAdaptiveFramerate > 0)
+	{
+		LimitFramerate = gRecordingAdaptiveFramerate;
+	}
+	if (LimitFramerate != 0)
+	{
+		if (FrameTime * LimitFramerate < gRecordingNextEncode)
+		{
+			DoEncode = FALSE;
+		}
+		else
+		{
+			if (gRecordingNextEncode == 0)
+			{
+				gRecordingNextEncode = FrameTime * LimitFramerate;
+			}
+			gRecordingNextEncode += gTickFreq.QuadPart;
+		}
+	}
+
+	if (HasActiveAudioCapture() && GetAudioBufferPressurePercent() >= 75)
+	{
+		DoEncode = FALSE;
+	}
+
+	// ignore frames if it comes from the past
+	if (FrameTime <= gRecordingLastFrame)
+	{
+		DoEncode = FALSE;
+	}
+	gRecordingLastFrame = FrameTime;
+	TrackAdaptive = gConfig.EnableAdaptiveGovernor && gRecordingAdaptiveFramerate > 0;
+	LeaveCriticalSection(&gVideoEncodeLock);
+
+	BOOL Dropped = FALSE;
+	if (DoEncode)
+	{
+		BeginVideoEncoderWork(&gVideoFrameEncodeBusyCount);
+		EnterCriticalSection(&gEncoderLock);
+		if (!Encoder_NewFrame(&gEncoder, Frame->Texture, Frame->Rect, FrameTime, gTickFreq.QuadPart))
+		{
+			// TODO: maybe highlight tray icon when droppped frames are increasing too much?
+			gRecordingDroppedFrames++;
+			Dropped = TRUE;
+		}
+		LeaveCriticalSection(&gEncoderLock);
+		EndVideoEncoderWork(&gVideoFrameEncodeBusyCount);
+	}
+
+	if (TrackAdaptive)
+	{
+		EnterCriticalSection(&gVideoEncodeLock);
+		if (gConfig.EnableAdaptiveGovernor && gRecordingAdaptiveFramerate > 0)
+		{
+			if (gRecordingAdaptiveWindowStart == 0)
+			{
+				gRecordingAdaptiveWindowStart = FrameTime;
+			}
+			gRecordingAdaptiveWindowFrames++;
+			if (Dropped)
+			{
+				gRecordingAdaptiveWindowDrops++;
+			}
+
+			if (FrameTime - gRecordingAdaptiveWindowStart >= 5ULL * gTickFreq.QuadPart)
+			{
+				if (gRecordingAdaptiveWindowFrames > 0)
+				{
+					float DropRatio = (float)gRecordingAdaptiveWindowDrops / (float)gRecordingAdaptiveWindowFrames;
+					if (DropRatio > 0.05f && gRecordingAdaptiveFramerate > gRecordingAdaptiveMinFramerate)
+					{
+						DWORD Step = max(1, gRecordingAdaptiveFramerate / 10);
+						DWORD Next = gRecordingAdaptiveFramerate > Step ? gRecordingAdaptiveFramerate - Step : gRecordingAdaptiveMinFramerate;
+						gRecordingAdaptiveFramerate = max(gRecordingAdaptiveMinFramerate, Next);
+					}
+					else if (DropRatio < 0.01f && gRecordingAdaptiveFramerate < gRecordingAdaptiveMaxFramerate)
+					{
+						gRecordingAdaptiveFramerate = min(gRecordingAdaptiveMaxFramerate, gRecordingAdaptiveFramerate + 1);
+					}
+				}
+
+				gRecordingAdaptiveWindowStart = FrameTime;
+				gRecordingAdaptiveWindowFrames = 0;
+				gRecordingAdaptiveWindowDrops = 0;
+			}
+		}
+		LeaveCriticalSection(&gVideoEncodeLock);
+	}
+
+	if (gConfig.EnableLimitLength || gConfig.EnableLimitSize)
+	{
+		BOOL Stop = FALSE;
+
+		if (gConfig.EnableLimitLength)
+		{
+			if (FrameTime - gEncoder.StartTime >= (UINT64)(gConfig.LimitLength * gTickFreq.QuadPart))
+			{
+				Stop = TRUE;
+			}
+		}
+		if (gConfig.EnableLimitSize && !Stop)
+		{
+			UINT64 FileSize;
+			DWORD Bitrate, LengthMsec;
+			EnterCriticalSection(&gEncoderLock);
+			Encoder_GetStats(&gEncoder, &Bitrate, &LengthMsec, &FileSize);
+			LeaveCriticalSection(&gEncoderLock);
+
+			// reserve 0.5% for mp4 format overhead (probably an overestimate)
+			if (1000 * FileSize >= (995ULL * gConfig.LimitSize) << 20)
+			{
+				Stop = TRUE;
+			}
+		}
+
+		if (Stop)
+		{
+			PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+			return true;
+		}
+	}
+	return true;
+}
+
+static BOOL ParseCliUnsigned(LPCWSTR Text, DWORD MaxValue, DWORD* Value)
+{
+	if (Text == NULL || Text[0] == 0)
+	{
+		return FALSE;
+	}
+
+	WCHAR* End = NULL;
+	unsigned long Parsed = wcstoul(Text, &End, 10);
+	if (*End != 0 || Parsed > MaxValue)
+	{
+		return FALSE;
+	}
+
+	*Value = (DWORD)Parsed;
+	return TRUE;
+}
+
+static BOOL ParseCommandLineOptions(void)
+{
+	int ArgCount = 0;
+	LPWSTR* Args = CommandLineToArgvW(GetCommandLineW(), &ArgCount);
+	if (!Args)
+	{
+		return TRUE;
+	}
+
+	BOOL HaveCliArgs = FALSE;
+	BOOL HaveMode = FALSE;
+	DWORD CliMode = HOT_RECORD_MONITOR;
+	WCHAR CliOutputPath[MAX_PATH] = { 0 };
+
+	for (int Index = 1; Index < ArgCount; Index++)
+	{
+		LPCWSTR Arg = Args[Index];
+		if (StrCmpIW(Arg, L"--mode") == 0)
+		{
+			HaveCliArgs = TRUE;
+			if (++Index >= ArgCount)
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+
+			LPCWSTR Value = Args[Index];
+			if (StrCmpIW(Value, L"monitor") == 0)
+			{
+				CliMode = HOT_RECORD_MONITOR;
+			}
+			else if (StrCmpIW(Value, L"window") == 0)
+			{
+				CliMode = HOT_RECORD_WINDOW;
+			}
+			else if (StrCmpIW(Value, L"region") == 0)
+			{
+				CliMode = HOT_RECORD_REGION;
+			}
+			else
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+			HaveMode = TRUE;
+		}
+		else if (StrCmpIW(Arg, L"--duration") == 0)
+		{
+			HaveCliArgs = TRUE;
+			if (++Index >= ArgCount || !ParseCliUnsigned(Args[Index], 86400, &gCliDurationSec))
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+		}
+		else if (StrCmpIW(Arg, L"--output") == 0)
+		{
+			HaveCliArgs = TRUE;
+			if (++Index >= ArgCount || Args[Index][0] == 0 || lstrlenW(Args[Index]) >= _countof(CliOutputPath))
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+			StrCpyNW(CliOutputPath, Args[Index], _countof(CliOutputPath));
+		}
+		else if (StrCmpIW(Arg, L"--audio") == 0)
+		{
+			HaveCliArgs = TRUE;
+			if (++Index >= ArgCount)
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+
+			LPCWSTR Value = Args[Index];
+			gCliSystemAudioOverride = TRUE;
+			if (StrCmpIW(Value, L"on") == 0 || StrCmpIW(Value, L"1") == 0)
+			{
+				gCliSystemAudioEnabled = TRUE;
+			}
+			else if (StrCmpIW(Value, L"off") == 0 || StrCmpIW(Value, L"0") == 0)
+			{
+				gCliSystemAudioEnabled = FALSE;
+			}
+			else
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+		}
+		else if (StrCmpIW(Arg, L"--system-audio") == 0)
+		{
+			HaveCliArgs = TRUE;
+			if (++Index >= ArgCount)
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+
+			LPCWSTR Value = Args[Index];
+			gCliSystemAudioOverride = TRUE;
+			if (StrCmpIW(Value, L"on") == 0 || StrCmpIW(Value, L"1") == 0)
+			{
+				gCliSystemAudioEnabled = TRUE;
+			}
+			else if (StrCmpIW(Value, L"off") == 0 || StrCmpIW(Value, L"0") == 0)
+			{
+				gCliSystemAudioEnabled = FALSE;
+			}
+			else
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+		}
+		else if (StrCmpIW(Arg, L"--mic") == 0)
+		{
+			HaveCliArgs = TRUE;
+			if (++Index >= ArgCount)
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+
+			LPCWSTR Value = Args[Index];
+			gCliMicOverride = TRUE;
+			if (StrCmpIW(Value, L"on") == 0 || StrCmpIW(Value, L"1") == 0)
+			{
+				gCliMicEnabled = TRUE;
+			}
+			else if (StrCmpIW(Value, L"off") == 0 || StrCmpIW(Value, L"0") == 0)
+			{
+				gCliMicEnabled = FALSE;
+			}
+			else
+			{
+				LocalFree(Args);
+				gExitCode = 1;
+				return FALSE;
+			}
+		}
+		else if (StrCmpIW(Arg, L"--minimize") == 0)
+		{
+			HaveCliArgs = TRUE;
+			gCliMinimize = TRUE;
+		}
+		else
+		{
+			LocalFree(Args);
+			gExitCode = 1;
+			return FALSE;
+		}
+	}
+
+	LocalFree(Args);
+
+	if (!HaveCliArgs)
+	{
+		return TRUE;
+	}
+	if (!HaveMode)
+	{
+		gExitCode = 1;
+		return FALSE;
+	}
+
+	gCliOneShot = TRUE;
+	gCliCaptureMode = CliMode;
+	if (CliOutputPath[0])
+	{
+		StrCpyNW(gCliOutputPath, CliOutputPath, _countof(gCliOutputPath));
+	}
+
+	return TRUE;
+}
+
+#ifndef NDEBUG
+int WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR cmdline, int cmdshow)
+#else
+void WinMainCRTStartup()
+#endif
+{
+	gExitCode = 0;
+	if (!ParseCommandLineOptions())
+	{
+		ExitProcess(gExitCode ? gExitCode : 1);
+	}
+
+	WNDCLASSEXW WindowClass =
+	{
+		.cbSize = sizeof(WindowClass),
+		.lpfnWndProc = WindowProc,
+		.hInstance = GetModuleHandleW(NULL),
+		.lpszClassName = L"camstudio_window_class",
+	};
+
+	HWND Existing = FindWindowW(WindowClass.lpszClassName, NULL);
+	if (Existing)
+	{
+		PostMessageW(Existing, WM_CAMSTUDIO_ALREADY_RUNNING, 0, 0);
+		ExitProcess(gCliOneShot ? 2 : 0);
+	}
+
+	if (!ScreenCapture_IsSupported())
+	{
+		MessageBoxW(NULL, L"Windows 10 Version 1903, May 2019 Update (19H1) or newer is required!", CAMSTUDIO_TITLE, MB_ICONEXCLAMATION);
+		ExitProcess(0);
+	}
+
+	GetModuleFileNameW(NULL, gConfigPath, _countof(gConfigPath));
+	PathRenameExtensionW(gConfigPath, L".ini");
+
+	HR(CoInitializeEx(0, COINIT_APARTMENTTHREADED));
+
+	Config_Defaults(&gConfig);
+	if (PathFileExistsW(gConfigPath))
+	{
+		Config_Load(&gConfig, gConfigPath);
+	}
+	else
+	{
+		WCHAR LegacyConfigPath[MAX_PATH];
+		if (TryGetLegacyConfigPath(gConfigPath, LegacyConfigPath, _countof(LegacyConfigPath)) && PathFileExistsW(LegacyConfigPath))
+		{
+			Config_Load(&gConfig, LegacyConfigPath);
+			Config_Save(&gConfig, gConfigPath);
+		}
+		else
+		{
+			Config_Load(&gConfig, gConfigPath);
+		}
+	}
+	if (gCliOneShot)
+	{
+		gConfig.StartDelaySec = 0;
+		gConfig.OpenFolder = FALSE;
+		if (gCliSystemAudioOverride)
+		{
+			gConfig.CaptureAudio = gCliSystemAudioEnabled;
+		}
+		if (gCliMicOverride)
+		{
+			gConfig.CaptureMicrophone = gCliMicEnabled;
+		}
+		if (gCliDurationSec > 0)
+		{
+			gConfig.EnableLimitLength = TRUE;
+			gConfig.LimitLength = gCliDurationSec;
+		}
+	}
+	ScreenCapture_Create(&gCapture, &OnCaptureFrame, true);
+	Encoder_Init(&gEncoder);
+
+	ZeroMemory(&gMicAudio, sizeof(gMicAudio));
+
+	QueryPerformanceFrequency(&gTickFreq);
+	InitializeCriticalSection(&gAudioEncodeLock);
+	InitializeCriticalSection(&gVideoEncodeLock);
+	InitializeCriticalSection(&gEncoderLock);
+	gAudioEncodeThreadStop = FALSE;
+	InterlockedExchange(&gAudioEncodeRequested, 0);
+	gVideoUpdateThreadStop = FALSE;
+	InterlockedExchange(&gVideoUpdateRequested, 0);
+	gAudioEncodeEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+	gAudioEncodeThread = CreateThread(NULL, 0, &AudioEncodeThreadProc, NULL, 0, NULL);
+	gVideoUpdateEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+	gVideoUpdateThread = CreateThread(NULL, 0, &VideoUpdateThreadProc, NULL, 0, NULL);
+	if (!gAudioEncodeEvent || !gAudioEncodeThread || !gVideoUpdateEvent || !gVideoUpdateThread)
+	{
+		if (gAudioEncodeThread)
+		{
+			CloseHandle(gAudioEncodeThread);
+			gAudioEncodeThread = NULL;
+		}
+		if (gAudioEncodeEvent)
+		{
+			CloseHandle(gAudioEncodeEvent);
+			gAudioEncodeEvent = NULL;
+		}
+		if (gVideoUpdateThread)
+		{
+			CloseHandle(gVideoUpdateThread);
+			gVideoUpdateThread = NULL;
+		}
+		if (gVideoUpdateEvent)
+		{
+			CloseHandle(gVideoUpdateEvent);
+			gVideoUpdateEvent = NULL;
+		}
+		DeleteCriticalSection(&gAudioEncodeLock);
+		DeleteCriticalSection(&gVideoEncodeLock);
+		DeleteCriticalSection(&gEncoderLock);
+		MessageBoxW(NULL, L"Cannot initialize background worker threads!", CAMSTUDIO_TITLE, MB_ICONERROR);
+		ExitProcess(1);
+	}
+
+	gCursorArrow = LoadCursor(NULL, IDC_ARROW);
+	gCursorClick = LoadCursor(NULL, IDC_HAND);
+	gCursorResize[CAMSTUDIO_RESIZE_NONE] = LoadCursor(NULL, IDC_CROSS);
+	gCursorResize[CAMSTUDIO_RESIZE_M]    = LoadCursor(NULL, IDC_SIZEALL);
+	gCursorResize[CAMSTUDIO_RESIZE_T]    = gCursorResize[CAMSTUDIO_RESIZE_B]  = LoadCursor(NULL, IDC_SIZENS);
+	gCursorResize[CAMSTUDIO_RESIZE_L]    = gCursorResize[CAMSTUDIO_RESIZE_R]  = LoadCursor(NULL, IDC_SIZEWE);
+	gCursorResize[CAMSTUDIO_RESIZE_TL]   = gCursorResize[CAMSTUDIO_RESIZE_BR] = LoadCursor(NULL, IDC_SIZENWSE);
+	gCursorResize[CAMSTUDIO_RESIZE_TR]   = gCursorResize[CAMSTUDIO_RESIZE_BL] = LoadCursor(NULL, IDC_SIZENESW);
+
+	gFont = CreateFontW(-CAMSTUDIO_UI_FONT_SIZE, 0, 0, 0, FW_NORMAL,
+		FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+	Assert(gFont);
+
+	gFontBold = CreateFontW(-CAMSTUDIO_UI_FONT_SIZE, 0, 0, 0, FW_BOLD,
+		FALSE, FALSE, FALSE,DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+	Assert(gFontBold);
+
+	gIcon1 = LoadIconW(WindowClass.hInstance, MAKEINTRESOURCEW(1));
+	gIcon2 = LoadIconW(WindowClass.hInstance, MAKEINTRESOURCEW(2));
+	gIconPaused = LoadIconW(WindowClass.hInstance, MAKEINTRESOURCEW(3));
+	if (!gIconPaused)
+	{
+		gIconPaused = CreatePausedTrayIcon(gIcon2);
+	}
+	Assert(gIcon1 && gIcon2);
+
+	WM_TASKBARCREATED = RegisterWindowMessageW(L"TaskbarCreated");
+	Assert(WM_TASKBARCREATED);
+
+	ATOM Atom = RegisterClassExW(&WindowClass);
+	Assert(Atom);
+
+	gWindow = CreateWindowExW(
+		0, WindowClass.lpszClassName, CAMSTUDIO_TITLE, WS_POPUP,
+		CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+		NULL, NULL, WindowClass.hInstance, NULL);
+	if (!gWindow)
+	{
+		ExitProcess(0);
+	}
+	if (!gCliOneShot && !EnableHotKeys())
+	{
+		ShowHotkeyConflictMessage();
+	}
+
+	if (gCliOneShot)
+	{
+		if (gCliMinimize)
+		{
+			ShowWindow(gWindow, SW_MINIMIZE);
+		}
+
+		ExecuteCaptureHotkey(gCliCaptureMode);
+		if (!gRecording && gRectContext == NULL)
+		{
+			gExitCode = 2;
+			PostMessageW(gWindow, WM_CLOSE, 0, 0);
+		}
+	}
+
+	for (;;)
+	{
+		MSG Message;
+		BOOL Result = GetMessageW(&Message, NULL, 0, 0);
+		if (Result == 0)
+		{
+			ExitProcess(gExitCode);
+		}
+		Assert(Result > 0);
+
+		TranslateMessage(&Message);
+		DispatchMessageW(&Message);
+	}
+}
+
+
+
+

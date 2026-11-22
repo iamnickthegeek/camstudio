@@ -1,0 +1,31 @@
+name: build
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [ x64, arm64 ]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build (${{ matrix.arch }})
+        shell: cmd
+        run: build.cmd ${{ matrix.arch }}
+
+      - name: Upload ${{ matrix.arch }} binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: camstudio-${{ matrix.arch }}
+          path: camstudio-${{ matrix.arch }}.exe
+          if-no-files-found: error
