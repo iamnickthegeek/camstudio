@@ -1210,6 +1210,10 @@ static DWORD WINAPI VideoUpdateThreadProc(LPVOID Arg)
 				{
 					if (gRecordingLastFrame == 0 || (int64_t)(RecordingTime - gRecordingLastFrame) >= (int64_t)FreshCaptureThreshold)
 					{
+						// Claim the busy count while still holding gVideoEncodeLock:
+						// StopRecording serialises on this lock before it waits for the
+						// counter, so a tick that starts here can no longer be missed.
+						BeginVideoEncoderWork(&gVideoUpdateEncodeBusyCount);
 						DoUpdate = TRUE;
 					}
 				}
@@ -1217,7 +1221,6 @@ static DWORD WINAPI VideoUpdateThreadProc(LPVOID Arg)
 			LeaveCriticalSection(&gVideoEncodeLock);
 			if (DoUpdate)
 			{
-				BeginVideoEncoderWork(&gVideoUpdateEncodeBusyCount);
 				EnterCriticalSection(&gEncoderLock);
 				Encoder_Update(&gEncoder, RecordingTime, gTickFreq.QuadPart);
 				LeaveCriticalSection(&gEncoderLock);
