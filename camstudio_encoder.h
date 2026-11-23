@@ -1503,19 +1503,30 @@ void Encoder_Update(Encoder* Encoder, UINT64 Time, UINT64 TimePeriod)
 	}
 }
 
+static DWORD Encoder_StatsBitrate(const MF_SINK_WRITER_STATISTICS* Stats)
+{
+	// llLastTimestampProcessed is the divisor and is 0 on the very first frame.
+	if (Stats->llLastTimestampProcessed <= 0)
+	{
+		return 0;
+	}
+
+	return (DWORD)MFllMulDiv(8 * Stats->qwByteCountProcessed, MF_UNITS_PER_SECOND, 1000 * Stats->llLastTimestampProcessed, 0);
+}
+
 void Encoder_GetStats(Encoder* Encoder, DWORD* Bitrate, DWORD* LengthMsec, UINT64* FileSize)
 {
 	MF_SINK_WRITER_STATISTICS Stats = { .cb = sizeof(Stats) };
 	HR(IMFSinkWriter_GetStatistics(Encoder->Writer, Encoder->VideoStreamIndex, &Stats));
 
-	*Bitrate = (DWORD)MFllMulDiv(8 * Stats.qwByteCountProcessed, MF_UNITS_PER_SECOND, 1000 * Stats.llLastTimestampProcessed, 0);
+	*Bitrate = Encoder_StatsBitrate(&Stats);
 	*LengthMsec = (DWORD)(Stats.llLastTimestampProcessed / 10000);
 	*FileSize = Stats.qwByteCountProcessed;
 
 	if (Encoder->AudioStreamIndex >= 0)
 	{
 		HR(IMFSinkWriter_GetStatistics(Encoder->Writer, Encoder->AudioStreamIndex, &Stats));
-		*Bitrate += (DWORD)MFllMulDiv(8 * Stats.qwByteCountProcessed, MF_UNITS_PER_SECOND, 1000 * Stats.llLastTimestampProcessed, 0);
+		*Bitrate += Encoder_StatsBitrate(&Stats);
 		*FileSize += Stats.qwByteCountProcessed;
 	}
 
