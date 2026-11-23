@@ -1516,10 +1516,17 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	}
 
 	DWM_TIMING_INFO Info = { .cbSize = sizeof(Info) };
-	HR(DwmGetCompositionTimingInfo(NULL, &Info));
+	HRESULT TimingResult = DwmGetCompositionTimingInfo(NULL, &Info);
 
 	DWORD FramerateNum = Info.rateCompose.uiNumerator;
 	DWORD FramerateDen = Info.rateCompose.uiDenominator;
+	if (FAILED(TimingResult) || FramerateNum == 0 || FramerateDen == 0)
+	{
+		// Composition timing is unavailable (e.g. composition disabled), so the
+		// query leaves the rate at 0/0. Assume 60/1 instead of dividing by zero below.
+		FramerateNum = 60;
+		FramerateDen = 1;
+	}
 	if (gConfig.VideoMaxFramerate > 0 && gConfig.VideoMaxFramerate * FramerateDen < FramerateNum)
 	{
 		// limit rate only if max framerate is specified and it is lower than compositor framerate
