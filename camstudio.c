@@ -1573,6 +1573,15 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		.FramerateDen = FramerateDen,
 		.Config = &gConfig,
 	};
+	if (EncConfig.Width == 0 || EncConfig.Height == 0)
+	{
+		// ScreenCapture__GetRect returns {0} when the DWM bounds query fails, and a
+		// zero-sized encoder would copy into a null texture on the first frame.
+		ShowNotification(L"The selected window has no capture area. It may be minimized or off-screen.", L"Cannot Start Recording", NIIF_WARNING);
+		ScreenCapture_Stop(&gCapture);
+		ID3D11Device_Release(Device);
+		return;
+	}
 	BOOL StartedSystemAudio = FALSE;
 	BOOL StartedMicrophone = FALSE;
 	BOOL AnyAudioRequested = gConfig.CaptureAudio || gConfig.CaptureMicrophone;
