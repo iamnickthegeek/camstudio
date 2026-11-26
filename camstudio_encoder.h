@@ -313,9 +313,12 @@ static void Encoder__OutputAudioSamples(Encoder* Encoder, DWORD WaitTimeoutMs)
 		HRESULT WriteHr = IMFSinkWriter_WriteSample(Encoder->Writer, Encoder->AudioStreamIndex, Sample);
 		if (FAILED(WriteHr))
 		{
-			atomic_fetch_or(&Encoder->AudioSampleAvailable, 1ULL << Index);
-			IMFSample_Release(Sample);
+			// The writer did not take the sample, so the pool still owns it.
+			// Releasing it here would free the object while the pool keeps the
+			// pointer and marks it available again, and the next submission
+			// would hand freed memory back to the resampler.
 			IMFTrackedSample_Release(Tracked);
+			atomic_fetch_or(&Encoder->AudioSampleAvailable, 1ULL << Index);
 			Assert(SUCCEEDED(WriteHr));
 			break;
 		}
@@ -370,9 +373,10 @@ static void Encoder__OutputMicSamples(Encoder* Encoder, DWORD WaitTimeoutMs)
 		HRESULT WriteHr = IMFSinkWriter_WriteSample(Encoder->Writer, Encoder->MicStreamIndex, Sample);
 		if (FAILED(WriteHr))
 		{
-			atomic_fetch_or(&Encoder->MicSampleAvailable, 1ULL << Index);
-			IMFSample_Release(Sample);
+			// Same as the audio pool above: the writer refused the sample, so
+			// the pool's reference must be kept or the pointer goes stale.
 			IMFTrackedSample_Release(Tracked);
+			atomic_fetch_or(&Encoder->MicSampleAvailable, 1ULL << Index);
 			Assert(SUCCEEDED(WriteHr));
 			break;
 		}
