@@ -1533,8 +1533,10 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	if (gConfig.EnableDiskGuard && !HasMinimumDiskSpaceMB(DiskGuardPath, gConfig.MinFreeSpaceMB))
 	{
 		WCHAR Text[256];
-		StrFormat(Text, L"Not enough free disk space.\nRequired free space: %u MB", gConfig.MinFreeSpaceMB);
-		ShowNotification(Text, L"Cannot Start Recording", NIIF_WARNING);
+		StrFormat(Text,
+			L"Not enough free disk space to start recording.\n\nRequired free space: %u MB\n\nFree some space or choose another output folder.",
+			gConfig.MinFreeSpaceMB);
+		MessageBoxW(NULL, Text, L"Cannot Start Recording", MB_ICONWARNING);
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -1866,7 +1868,9 @@ static void StopRecording(void)
 			// Remove it rather than presenting an empty file as a normal save.
 			DeleteFileW(Renamed ? gRecordingPath : gRecordingTempPath);
 			gRecordingPath[0] = 0;
-			ShowNotification(L"Nothing was recorded - the recording was too short to capture a picture.", CAMSTUDIO_TITLE, NIIF_INFO);
+			MessageBoxW(NULL,
+				L"Nothing was recorded.\n\nThe recording was too short to capture a picture, so no file was saved.",
+				L"Nothing Recorded", MB_ICONINFORMATION);
 		}
 		else if (Finalized && Renamed)
 		{
