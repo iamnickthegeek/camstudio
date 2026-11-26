@@ -2,6 +2,7 @@ Changelog
 =========
 
 ##### 2026.11.26
+ * version 3.2.1: crash-path fixes on top of 3.2.0
  * fix a divide-by-zero at capture start when the desktop compositor timing query fails
  * fix a divide-by-zero in the statistics used by the size limit before the first frame
  * reject a zero-sized capture area before the encoder starts, instead of copying into a null texture

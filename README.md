@@ -6,7 +6,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 
 ## Status
 
-- Current release: CamStudio 3.2.0, November 2026 — first public source release
+- Current release: CamStudio 3.2.1, November 2026 — crash fixes; 3.2.0 was the first public source release
 - Previous: CamStudio 3.1 beta (March 2026); CamStudio 3.0 (March 2025)
 - Supported platforms: Windows 10 version 1903 or later, and Windows 11
 - Architecture: 64-bit
