@@ -1,6 +1,12 @@
 Changelog
 =========
 
+##### 2026.11.26
+ * fix a divide-by-zero at capture start when the desktop compositor timing query fails
+ * fix a divide-by-zero in the statistics used by the size limit before the first frame
+ * reject a zero-sized capture area before the encoder starts, instead of copying into a null texture
+ * close a stop-time race between the video maintenance tick and encoder shutdown
+
 ##### 2026.11.22
  * version 3.2.0: first public source release; supersedes the 3.1 Beta pre-release
  * licence changed to GNU GPL v2 or later; the wcap-derived engine remains public domain under `LICENSE-wcap`
