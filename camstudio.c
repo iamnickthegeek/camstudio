@@ -1821,7 +1821,8 @@ static void StopRecording(void)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.encoder_stop_begin");
 #endif
-	Encoder_Stop(&gEncoder);
+	BOOL Finalized = Encoder_Stop(&gEncoder);
+	BOOL HaveContent = gEncoder.VideoHaveLastFrame;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.encoder_stop_done");
 #endif
@@ -1829,11 +1830,39 @@ static void StopRecording(void)
 	LeaveCriticalSection(&gVideoEncodeLock);
 	if (gRecordingTempPath[0])
 	{
-		if (!MoveFileExW(gRecordingTempPath, gRecordingPath, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING))
+		BOOL Renamed = FALSE;
+		if (Finalized)
 		{
-			WCHAR Text[512];
-			StrFormat(Text, L"Could not finalize recording name.\nTemporary file: %ls", gRecordingTempPath);
-			ShowNotification(Text, L"Warning", NIIF_WARNING);
+			Renamed = MoveFileExW(gRecordingTempPath, gRecordingPath, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);
+		}
+
+		if (!HaveContent)
+		{
+			// No frame was ever encoded, so there is no usable recording to keep.
+			// Remove it rather than presenting an empty file as a normal save.
+			DeleteFileW(Renamed ? gRecordingPath : gRecordingTempPath);
+			gRecordingPath[0] = 0;
+			ShowNotification(L"Nothing was recorded - the recording was too short to capture a picture.", CAMSTUDIO_TITLE, NIIF_INFO);
+		}
+		else if (!Finalized)
+		{
+			WCHAR Text[1024];
+			StrFormat(Text,
+				L"The recording could not be finished, so the unfinished file has been kept:\n\n%ls\n\n"
+				L"This usually means the disk is full or the output folder is no longer writable. "
+				L"The file will not play until it is repaired.",
+				gRecordingTempPath);
+			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
+			StrCpyW(gRecordingPath, gRecordingTempPath);
+		}
+		else if (!Renamed)
+		{
+			WCHAR Text[1024];
+			StrFormat(Text,
+				L"The recording was saved but could not be given its final name. It remains here:\n\n%ls\n\n"
+				L"You can rename this file yourself; it is a complete recording.",
+				gRecordingTempPath);
+			MessageBoxW(NULL, Text, L"Recording Saved With a Temporary Name", MB_ICONWARNING);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
 		gRecordingTempPath[0] = 0;
@@ -1841,7 +1870,7 @@ static void StopRecording(void)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.rename_done");
 #endif
-	if (gConfig.OpenFolder)
+	if (gConfig.OpenFolder && gRecordingPath[0])
 	{
 		ShowFileInFolder(gRecordingPath);
 	}

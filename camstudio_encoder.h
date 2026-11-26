@@ -109,7 +109,7 @@ EncoderConfig;
 
 static void Encoder_Init(Encoder* Encoder);
 static BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config);
-static void Encoder_Stop(Encoder* Encoder);
+static BOOL Encoder_Stop(Encoder* Encoder);
 
 static BOOL Encoder_NewFrame(Encoder* Encoder, ID3D11Texture2D* Texture, RECT Rect, UINT64 Time, UINT64 TimePeriod);
 static BOOL Encoder_NewSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod);
@@ -1076,7 +1076,7 @@ bail:
 	return Result;
 }
 
-void Encoder_Stop(Encoder* Encoder)
+BOOL Encoder_Stop(Encoder* Encoder)
 {
 	if (Encoder->AudioStreamIndex >= 0)
 	{
@@ -1093,8 +1093,15 @@ void Encoder_Stop(Encoder* Encoder)
 		IMFTransform_Release(Encoder->MicResampler);
 	}
 
-	IMFSinkWriter_Finalize(Encoder->Writer);
-	IMFSinkWriter_Release(Encoder->Writer);
+	// The caller renames the temporary file on success and keeps it on failure,
+	// so a file that cannot be finished is never presented as a normal save.
+	HRESULT FinalizeResult = E_FAIL;
+	if (Encoder->Writer)
+	{
+		FinalizeResult = IMFSinkWriter_Finalize(Encoder->Writer);
+		IMFSinkWriter_Release(Encoder->Writer);
+		Encoder->Writer = NULL;
+	}
 
 	if (Encoder->AudioStreamIndex >= 0)
 	{
@@ -1126,6 +1133,8 @@ void Encoder_Stop(Encoder* Encoder)
 
 	ID3D11Multithread_Release(Encoder->Multithread);
 	ID3D11DeviceContext_Release(Encoder->Context);
+
+	return SUCCEEDED(FinalizeResult);
 }
 
 static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Timestamp)
