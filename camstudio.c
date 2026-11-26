@@ -103,6 +103,7 @@ static BOOL gRecording;
 static BOOL gRecordingPaused;
 static DWORD gRecordingLimitFramerate;
 static DWORD gRecordingDroppedFrames;
+static volatile LONG gRecordingWriteFailed;
 static UINT64 gRecordingLastFrame;
 static UINT64 gRecordingNextEncode;
 static UINT64 gRecordingNextTooltip;
@@ -699,6 +700,15 @@ static void WaitForVideoEncoderIdle(void)
 	}
 }
 
+static void HandleEncoderWriteFailure(void)
+{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"encoder.write_failed");
+#endif
+	// The flag is already set by the caller; this only asks for the stop.
+	PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+}
+
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static void AppendVideoEncoderWaitCountsTrace(LPCWSTR Stage)
 {
@@ -1192,6 +1202,7 @@ static DWORD WINAPI VideoUpdateThreadProc(LPVOID Arg)
 			LARGE_INTEGER Time;
 			QueryPerformanceCounter(&Time);
 			BOOL DoUpdate = FALSE;
+			BOOL WriteFailed = FALSE;
 			UINT64 RecordingTime = 0;
 			UINT64 FreshCaptureThreshold = max(1ULL, gTickFreq.QuadPart / 4); // 250 msec
 			EnterCriticalSection(&gVideoEncodeLock);
@@ -1223,8 +1234,19 @@ static DWORD WINAPI VideoUpdateThreadProc(LPVOID Arg)
 			{
 				EnterCriticalSection(&gEncoderLock);
 				Encoder_Update(&gEncoder, RecordingTime, gTickFreq.QuadPart);
+				WriteFailed = gEncoder.WriteFailed;
+				if (WriteFailed)
+				{
+					// Record it before releasing the busy count: stop reads this
+					// flag only after the count reaches zero.
+					InterlockedExchange(&gRecordingWriteFailed, 1);
+				}
 				LeaveCriticalSection(&gEncoderLock);
 				EndVideoEncoderWork(&gVideoUpdateEncodeBusyCount);
+			}
+			if (WriteFailed)
+			{
+				HandleEncoderWriteFailure();
 			}
 		}
 	}
@@ -1679,6 +1701,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	gRecordingNextEncode = 0;
 	gRecordingLastFrame = 0;
 	gRecordingDroppedFrames = 0;
+	InterlockedExchange(&gRecordingWriteFailed, 0);
 	InterlockedExchange(&gVideoEncoderBusyCount, 0);
 	InterlockedExchange(&gVideoFrameEncodeBusyCount, 0);
 	InterlockedExchange(&gVideoUpdateEncodeBusyCount, 0);
@@ -1828,6 +1851,7 @@ static void StopRecording(void)
 #endif
 	LeaveCriticalSection(&gEncoderLock);
 	LeaveCriticalSection(&gVideoEncodeLock);
+	BOOL WriteFailed = InterlockedCompareExchange(&gRecordingWriteFailed, 0, 0) != 0;
 	if (gRecordingTempPath[0])
 	{
 		BOOL Renamed = FALSE;
@@ -1836,13 +1860,41 @@ static void StopRecording(void)
 			Renamed = MoveFileExW(gRecordingTempPath, gRecordingPath, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);
 		}
 
-		if (!HaveContent)
+		if (!HaveContent && !WriteFailed)
 		{
 			// No frame was ever encoded, so there is no usable recording to keep.
 			// Remove it rather than presenting an empty file as a normal save.
 			DeleteFileW(Renamed ? gRecordingPath : gRecordingTempPath);
 			gRecordingPath[0] = 0;
 			ShowNotification(L"Nothing was recorded - the recording was too short to capture a picture.", CAMSTUDIO_TITLE, NIIF_INFO);
+		}
+		else if (Finalized && Renamed)
+		{
+			if (WriteFailed)
+			{
+				WCHAR Text[1024];
+				StrFormat(Text,
+					L"The recording stopped early because the file could not be written. "
+					L"This usually means the disk is full or the output folder is no longer available.\n\n"
+					L"Everything recorded up to that point was saved here:\n\n%ls\n\n"
+					L"You can still play this file.",
+					gRecordingPath);
+				MessageBoxW(NULL, Text, L"Recording Stopped", MB_ICONERROR);
+			}
+		}
+		else if (WriteFailed)
+		{
+			WCHAR Text[1024];
+			StrFormat(Text,
+				L"The recording was stopped because the file could not be written. "
+				L"This usually means the disk is full or the output folder is no longer available.\n\n"
+				L"Your recording has been kept here:\n\n%ls\n\n%ls",
+				gRecordingTempPath,
+				Finalized
+					? L"You can rename this file yourself; it is a complete recording."
+					: L"The file is unfinished and will not play until it is repaired.");
+			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
+			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
 		else if (!Finalized)
 		{
@@ -1855,7 +1907,7 @@ static void StopRecording(void)
 			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
-		else if (!Renamed)
+		else
 		{
 			WCHAR Text[1024];
 			StrFormat(Text,
@@ -3200,6 +3252,7 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 	LeaveCriticalSection(&gVideoEncodeLock);
 
 	BOOL Dropped = FALSE;
+	BOOL WriteFailed = FALSE;
 	if (DoEncode)
 	{
 		BeginVideoEncoderWork(&gVideoFrameEncodeBusyCount);
@@ -3210,8 +3263,19 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 			gRecordingDroppedFrames++;
 			Dropped = TRUE;
 		}
+		WriteFailed = gEncoder.WriteFailed;
+		if (WriteFailed)
+		{
+			// Record it before releasing the busy count: stop reads this flag
+			// only after the count reaches zero.
+			InterlockedExchange(&gRecordingWriteFailed, 1);
+		}
 		LeaveCriticalSection(&gEncoderLock);
 		EndVideoEncoderWork(&gVideoFrameEncodeBusyCount);
+	}
+	if (WriteFailed)
+	{
+		HandleEncoderWriteFailure();
 	}
 
 	if (TrackAdaptive)

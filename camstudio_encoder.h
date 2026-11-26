@@ -53,6 +53,7 @@ typedef struct
 	BOOL   VideoDiscontinuity;
 	UINT64 VideoLastTime;
 	BOOL   VideoHaveLastFrame;
+	BOOL   WriteFailed; // a sink writer call failed; the recording cannot continue
 	DWORD  VideoLastFrameSampleIndex;
 	LONGLONG AudioNextSampleTime;
 	LONGLONG MicNextSampleTime;
@@ -974,6 +975,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	Encoder->FramerateDen = Config->FramerateDen;
 	Encoder->VideoDiscontinuity = FALSE;
 	Encoder->VideoHaveLastFrame = FALSE;
+	Encoder->WriteFailed = FALSE;
 	Encoder->VideoLastFrameSampleIndex = 0;
 	Encoder->VideoLastTime = 0x8000000000000000ULL; // some large time in future
 
@@ -1161,6 +1163,9 @@ static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Ti
 	HRESULT Hr = IMFSinkWriter_WriteSample(Encoder->Writer, Encoder->VideoStreamIndex, Sample);
 	if (FAILED(Hr))
 	{
+		// A refused write means the file is no longer being written; the capture
+		// side stops the recording so disk-full cannot masquerade as dropped frames.
+		Encoder->WriteFailed = TRUE;
 		atomic_fetch_or(&Encoder->VideoSampleAvailable, 1ULL << Index);
 		Assert(SUCCEEDED(Hr));
 		return FALSE;
