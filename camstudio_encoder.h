@@ -1468,41 +1468,23 @@ void Encoder_Update(Encoder* Encoder, UINT64 Time, UINT64 TimePeriod)
 	UINT64 FramePeriod = DIV_ROUND_UP((UINT64)TimePeriod * Encoder->FramerateDen, Encoder->FramerateNum);
 	FramePeriod = max(1, FramePeriod);
 
-	// Fill short capture stalls by duplicating the last completed frame.
-	for (UINT32 Fill = 0; Fill < ENCODER_VIDEO_MAX_DUPLICATE_FILL_PER_UPDATE && (int64_t)(Time - Encoder->VideoLastTime) >= (int64_t)FramePeriod; Fill++)
+	// Fill capture stalls by advancing the timeline, not by copying the last
+	// frame on the GPU. A stream tick tells the player to hold the previous
+	// picture, which is what the duplicate frame did, but without a graphics
+	// call that can block inside a driver while the display is changing.
+	if (Encoder->VideoHaveLastFrame)
 	{
-		if (!Encoder->VideoHaveLastFrame)
+		UINT64 MaxFill = FramePeriod * ENCODER_VIDEO_MAX_DUPLICATE_FILL_PER_UPDATE;
+		UINT64 Target = min(Time, Encoder->VideoLastTime + MaxFill);
+		if ((int64_t)(Target - Encoder->VideoLastTime) >= (int64_t)FramePeriod)
 		{
-			break;
-		}
-
-		DWORD Index;
-		if (!Encoder__TryTakeVideoSample(Encoder, 2, &Index))
-		{
-			break;
-		}
-
-		if (Index != Encoder->VideoLastFrameSampleIndex)
-		{
-			ID3D11DeviceContext* Context = Encoder->Context;
-			ID3D11Multithread_Enter(Encoder->Multithread);
-			ID3D11DeviceContext_CopyResource(Context,
-				(ID3D11Resource*)Encoder->ConvertOutput[Index].Texture,
-				(ID3D11Resource*)Encoder->ConvertOutput[Encoder->VideoLastFrameSampleIndex].Texture);
-			ID3D11DeviceContext_Flush(Context);
-			ID3D11Multithread_Leave(Encoder->Multithread);
-		}
-
-		UINT64 FillTime = Encoder->VideoLastTime + FramePeriod;
-		LONGLONG Timestamp = MFllMulDiv(FillTime - Encoder->StartTime, MF_UNITS_PER_SECOND, TimePeriod, 0);
-		if (!Encoder__WriteVideoSample(Encoder, Index, Timestamp))
-		{
-			break;
-		}
+			LONGLONG Timestamp = MFllMulDiv(Target - Encoder->StartTime, MF_UNITS_PER_SECOND, TimePeriod, 0);
+			HR(IMFSinkWriter_SendStreamTick(Encoder->Writer, Encoder->VideoStreamIndex, Timestamp));
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-		atomic_fetch_add_explicit(&Encoder->DiagVideoDuplicateFrames, 1, memory_order_relaxed);
+			atomic_fetch_add_explicit(&Encoder->DiagVideoDuplicateFrames, 1, memory_order_relaxed);
 #endif
-		Encoder->VideoLastTime = FillTime;
+			Encoder->VideoLastTime = Target;
+		}
 	}
 
 	// if there was no frame during last second, add discontinuity
