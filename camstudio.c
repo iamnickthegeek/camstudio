@@ -106,6 +106,7 @@ static DWORD gRecordingDroppedFrames;
 static volatile LONG gRecordingWriteFailed;
 static UINT64 gRecordingLastFrame;
 static UINT64 gRecordingNextEncode;
+static DWORD gRecordingEncodeFramerate;
 static UINT64 gRecordingNextTooltip;
 static UINT64 gRecordingStartTime;
 static UINT64 gRecordingPauseStartTime;
@@ -1701,6 +1702,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 
 	gRecordingNextTooltip = 0;
 	gRecordingNextEncode = 0;
+	gRecordingEncodeFramerate = 0;
 	gRecordingLastFrame = 0;
 	gRecordingDroppedFrames = 0;
 	InterlockedExchange(&gRecordingWriteFailed, 0);
@@ -3227,16 +3229,32 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 	}
 	if (LimitFramerate != 0)
 	{
+		if (LimitFramerate != gRecordingEncodeFramerate)
+		{
+			// gRecordingNextEncode is kept in frame times of the current rate.
+			// When the governor changes the rate, move the schedule into the new
+			// units at this frame. Without this, the gate below compares a value
+			// built at the old rate against the new rate and rejects every frame
+			// until wall-clock time catches up - a freeze of roughly
+			// elapsed * (old rate / new rate - 1) seconds.
+			gRecordingNextEncode = FrameTime * LimitFramerate;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+			if (gRecordingEncodeFramerate != 0)
+			{
+				WCHAR Text[96];
+				StrFormat(Text, L"encoder.rate_change %u->%u", gRecordingEncodeFramerate, LimitFramerate);
+				AppendStopTrace(Text);
+			}
+#endif
+			gRecordingEncodeFramerate = LimitFramerate;
+		}
+
 		if (FrameTime * LimitFramerate < gRecordingNextEncode)
 		{
 			DoEncode = FALSE;
 		}
 		else
 		{
-			if (gRecordingNextEncode == 0)
-			{
-				gRecordingNextEncode = FrameTime * LimitFramerate;
-			}
 			gRecordingNextEncode += gTickFreq.QuadPart;
 		}
 	}
