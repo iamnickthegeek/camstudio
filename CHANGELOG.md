@@ -1,8 +1,15 @@
 Changelog
 =========
 
-##### 2026.11.26
- * version 3.2.1: crash-path fixes on top of 3.2.0
+##### 2026.11.26 (3.2.2)
+ * version 3.2.2: report save failures instead of presenting broken files as normal saves
+ * only rename the temporary file when the encoder finishes it; otherwise keep the `.tmp` and show its path
+ * stop the recording when the video file can no longer be written, instead of counting it as dropped frames
+ * fix a crash in the audio resampler when a write fails, caused by returning a freed sample to the pool
+ * remove recordings that captured no frames, with a notice, instead of leaving an empty `.mp4`
+ * show the "nothing recorded" and "not enough free disk space" notices as dialogs instead of tray balloons
+
+##### 2026.11.26 (3.2.1)
  * fix a divide-by-zero at capture start when the desktop compositor timing query fails
  * fix a divide-by-zero in the statistics used by the size limit before the first frame
  * reject a zero-sized capture area before the encoder starts, instead of copying into a null texture
