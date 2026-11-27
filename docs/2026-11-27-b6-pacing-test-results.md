@@ -125,13 +125,16 @@ These are separate from B6 and are not fixed.
    rejects anything, the governor never acts, and encoding runs below the
    target rate. Measure on a 1080p display.
 
-5. **Diagnostics gaps (B12 family).**
-   - `GetStopTracePath` passes a `WCHAR*` to the `StrFormat` macro, which sizes
+5. **Diagnostics gaps (B12 family).** Both were found here and are fixed on
+   `fix/diag-trace-path` (`2cccf12`), after this measurement was taken.
+   - `GetStopTracePath` passed a `WCHAR*` to the `StrFormat` macro, which sizes
      the buffer with `_countof`. On a pointer that is 4 characters, so the path
-     truncates to `C:\V` and **no `.stoptrace.txt` has ever been written**. Use
-     `StringCchPrintf` with the real buffer size.
-   - `WriteCaptureDiagnosticsSidecar` is only called inside the audio block, so
-     a recording without audio produces no `.diag.txt` at all.
+     truncated to `C:\V` and **no `.stoptrace.txt` had ever been written**. The
+     path is now built once per recording into its own buffer, which also stops
+     it splitting across two files at the rename.
+   - `WriteCaptureDiagnosticsSidecar` was only called inside the audio block, so
+     a recording without audio produced no `.diag.txt` at all. It is now written
+     unconditionally, between the audio drain and the audio capture stop.
    - Both of the above are why the run trace (next to the exe) was the only
      usable trace for this measurement, and why it was rotated between runs.
 
