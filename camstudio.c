@@ -853,44 +853,6 @@ static void DrainCapturedAudio(void)
 	}
 }
 
-static void ApplyMicrophoneVolume(void* Samples, UINT32 FrameCount)
-{
-	if (FrameCount == 0 || gMicAudio.Format == NULL)
-	{
-		return;
-	}
-
-	DWORD Volume = min(200, gConfig.MicrophoneVolume);
-	if (Volume == 100)
-	{
-		return;
-	}
-
-	float Gain = (float)Volume / 100.0f;
-	UINT32 Channels = gMicAudio.Format->nChannels ? gMicAudio.Format->nChannels : 1;
-	UINT32 SampleCount = FrameCount * Channels;
-
-	if (gMicAudio.Format->wBitsPerSample == 32)
-	{
-		float* Data = Samples;
-		for (UINT32 Index = 0; Index < SampleCount; Index++)
-		{
-			float Value = Data[Index] * Gain;
-			Data[Index] = fmaxf(-1.0f, fminf(1.0f, Value));
-		}
-	}
-	else if (gMicAudio.Format->wBitsPerSample == 16)
-	{
-		SHORT* Data = Samples;
-		for (UINT32 Index = 0; Index < SampleCount; Index++)
-		{
-			float Value = (float)Data[Index] * Gain;
-			Value = fmaxf(-32768.0f, fminf(32767.0f, Value));
-			Data[Index] = (SHORT)Value;
-		}
-	}
-}
-
 static BOOL EnsureAudioMixBuffer(UINT32 Size)
 {
 	if (Size <= gAudioMixBufferSize)
@@ -1127,13 +1089,7 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 		&& gAudio.Format->nChannels == gMicAudio.Format->nChannels
 		&& gAudio.Format->wBitsPerSample == gMicAudio.Format->wBitsPerSample;
 
-#if CAMSTUDIO_ENABLE_DUAL_TRACK
-	BOOL DualTrack = HaveSystem && HaveMic && gConfig.AudioMixMode == CONFIG_AUDIO_MIX_DUAL;
-#else
-	BOOL DualTrack = FALSE;
-#endif
-
-	if (HaveSystem && HaveMic && !DualTrack && !CanMixMic)
+	if (HaveSystem && HaveMic && !CanMixMic)
 	{
 		HaveMic = FALSE;
 	}
@@ -1141,7 +1097,7 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 	// The 0.5 headroom follows the configuration, not whether both streams
 	// happened to have a block this iteration. Scaling by data presence was
 	// the 6 dB pump on every alignment split (B8).
-	BOOL TwoStreamMix = HaveSystem && HaveMic && !DualTrack;
+	BOOL TwoStreamMix = HaveSystem && HaveMic;
 	float MixScale = TwoStreamMix ? 0.5f : 1.0f;
 
 	float MicGain = (float)min(200, gConfig.MicrophoneVolume) / 100.0f;
@@ -1176,36 +1132,6 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 		{
 			break;
 		}
-
-#if CAMSTUDIO_ENABLE_DUAL_TRACK
-		if (DualTrack)
-		{
-			if (HaveSystemData)
-			{
-				BOOL Accepted = Encoder_NewSamples(&gEncoder, System->Samples, System->FrameCount, System->Time, gTickFreq.QuadPart);
-				if (!Accepted)
-				{
-					break;
-				}
-				PendingAudio_Release(System);
-				continue;
-			}
-			if (HaveMicData)
-			{
-				if (MicGain != 1.0f)
-				{
-					ApplyMicrophoneVolume(Mic->Samples, Mic->FrameCount);
-				}
-				BOOL Accepted = Encoder_NewMicSamples(&gEncoder, Mic->Samples, Mic->FrameCount, Mic->Time, gTickFreq.QuadPart);
-				if (!Accepted)
-				{
-					break;
-				}
-				PendingAudio_Release(Mic);
-				continue;
-			}
-		}
-#endif
 
 		if (HaveSystemData && (!HaveMicData || System->Time + MixAlignTolerance < Mic->Time))
 		{
@@ -1915,11 +1841,6 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 
 	if (AnyAudioRequested)
 	{
-#if CAMSTUDIO_ENABLE_DUAL_TRACK
-		BOOL EnableDualMicTrack = gConfig.AudioMixMode == CONFIG_AUDIO_MIX_DUAL;
-#else
-		BOOL EnableDualMicTrack = FALSE;
-#endif
 
 		if (gConfig.CaptureAudio)
 		{
@@ -1961,16 +1882,10 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			}
 		}
 
-		if (EnableDualMicTrack && StartedSystemAudio && StartedMicrophone)
-		{
-			EncConfig.CaptureMicrophone = TRUE;
-			EncConfig.MicFormat = gMicAudio.Format;
-		}
-		else
-		{
-			EncConfig.CaptureMicrophone = FALSE;
-			EncConfig.MicFormat = NULL;
-		}
+		// The microphone is mixed into the single audio track. There is no
+		// second (dual-track) stream any more (B13).
+		EncConfig.CaptureMicrophone = FALSE;
+		EncConfig.MicFormat = NULL;
 	}
 	BOOL StartedEncoder = Encoder_Start(&gEncoder, Device, gRecordingTempPath, &EncConfig);
 	if (!StartedEncoder)

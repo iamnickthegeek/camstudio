@@ -18,9 +18,6 @@
 #define CONFIG_AUDIO_AAC  0
 #define CONFIG_AUDIO_FLAC 1
 
-#define CONFIG_AUDIO_MIX_SINGLE 0
-#define CONFIG_AUDIO_MIX_DUAL   1
-
 #define CONFIG_PRESET_PERFORMANCE 0
 #define CONFIG_PRESET_BALANCED    1
 #define CONFIG_PRESET_QUALITY     2
@@ -72,7 +69,6 @@ typedef struct
 	DWORD AudioChannels;
 	DWORD AudioSamplerate;
 	DWORD AudioBitrate;
-	DWORD AudioMixMode;
 	BOOL CaptureMicrophone;
 	WCHAR MicrophoneDeviceId[256];
 	DWORD MicrophoneVolume;
@@ -2256,7 +2252,6 @@ void Config_Defaults(Config* C)
 		.AudioChannels = 2,
 		.AudioSamplerate = 48000,
 		.AudioBitrate = 160,
-		.AudioMixMode = CONFIG_AUDIO_MIX_SINGLE,
 		.CaptureMicrophone = FALSE,
 		.MicrophoneDeviceId = L"",
 		.MicrophoneVolume = 100,
@@ -2454,7 +2449,8 @@ void Config_Load(Config* C, LPCWSTR FileName)
 	Config__GetInt(FileName, L"AudioChannels", &C->AudioChannels, (DWORD[]) { 1, 2, 0 });
 	Config__GetInt(FileName, L"AudioSamplerate", &C->AudioSamplerate, gAudioSamplerates);
 	Config__GetInt(FileName, L"AudioBitrate", &C->AudioBitrate, gAudioBitrates);
-	Config__GetInt(FileName, L"AudioMixMode", &C->AudioMixMode, (DWORD[]){ CONFIG_AUDIO_MIX_SINGLE, CONFIG_AUDIO_MIX_DUAL, 0 });
+	// AudioMixMode is no longer read: a dual-track request from an older INI
+	// is ignored and the recording is single-track (B13).
 	Config__GetBool(FileName, L"CaptureMicrophone", &C->CaptureMicrophone);
 	WCHAR MicDeviceId[256];
 	Config__ReadStringWithFallback(FileName, L"MicrophoneDeviceId", MicDeviceId, _countof(MicDeviceId));
@@ -2533,7 +2529,8 @@ void Config_Save(Config* C, LPCWSTR FileName)
 	Config__WriteInt(FileName, L"AudioChannels", C->AudioChannels);
 	Config__WriteInt(FileName, L"AudioSamplerate", C->AudioSamplerate);
 	Config__WriteInt(FileName, L"AudioBitrate", C->AudioBitrate);
-	Config__WriteInt(FileName, L"AudioMixMode", C->AudioMixMode);
+	// Remove the obsolete dual-track key from an existing INI on the next save.
+	WritePrivateProfileStringW(INI_SECTION, L"AudioMixMode", NULL, FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"CaptureMicrophone", C->CaptureMicrophone ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"MicrophoneDeviceId", C->MicrophoneDeviceId, FileName);
 	Config__WriteInt(FileName, L"MicrophoneVolume", C->MicrophoneVolume);
