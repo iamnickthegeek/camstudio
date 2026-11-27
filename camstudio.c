@@ -120,6 +120,7 @@ static DWORD gRecordingAdaptiveWindowDrops;
 static EXECUTION_STATE gRecordingState;
 static WCHAR gRecordingPath[MAX_PATH];
 static WCHAR gRecordingTempPath[MAX_PATH];
+static WCHAR gRecordingTracePath[MAX_PATH];
 static BYTE* gAudioMixBuffer;
 static UINT32 gAudioMixBufferSize;
 static UINT64 gAudioOutputTime;
@@ -1297,14 +1298,35 @@ static BOOL GetRunTracePath(WCHAR* Path, size_t PathCount)
 
 static BOOL GetStopTracePath(WCHAR* Path, size_t PathCount)
 {
-	UNREFERENCED_PARAMETER(PathCount);
-	LPCWSTR BasePath = gRecordingTempPath[0] ? gRecordingTempPath : gRecordingPath;
-	if (BasePath[0] == 0)
+	// Built once at the start of the recording (BuildRecordingTracePath). Deriving
+	// it here used to fail twice over: the path was formatted with StrFormat,
+	// which sizes the buffer with _countof and therefore wrote 4 characters
+	// ("C:\V") through a pointer, so no stop trace was ever written; and it
+	// followed gRecordingTempPath, which changes at the rename, so a working
+	// version would have split one recording across two files.
+	if (gRecordingTracePath[0] == 0)
 	{
 		return FALSE;
 	}
-	StrFormat(Path, L"%ls.stoptrace.txt", BasePath);
+	if (PathCount == 0 || wcslen(gRecordingTracePath) >= PathCount)
+	{
+		return FALSE;
+	}
+	StrCpyNW(Path, gRecordingTracePath, (int)PathCount);
 	return TRUE;
+}
+
+static void BuildRecordingTracePath(void)
+{
+	static const WCHAR Suffix[] = L".stoptrace.txt";
+
+	gRecordingTracePath[0] = 0;
+	if (gRecordingPath[0] == 0)
+	{
+		return;
+	}
+	StrCpyNW(gRecordingTracePath, gRecordingPath, _countof(gRecordingTracePath));
+	StrCatBuffW(gRecordingTracePath, Suffix, (int)_countof(gRecordingTracePath));
 }
 
 static void AppendTraceFile(LPCWSTR Path, LPCWSTR Stage)
@@ -1480,6 +1502,10 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		ID3D11Device_Release(Device);
 		return;
 	}
+
+	// One stop trace per recording, named after the finished file and fixed for
+	// the whole session, so the rename cannot move the rest of the trace.
+	BuildRecordingTracePath();
 
 	WCHAR OutputDirectory[MAX_PATH];
 	StrCpyNW(OutputDirectory, gRecordingPath, _countof(OutputDirectory));
@@ -1825,10 +1851,18 @@ static void StopRecording(void)
 		LeaveCriticalSection(&gAudioEncodeLock);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		AppendStopTrace(L"stop.audio_drain_done");
-		AppendStopTrace(L"stop.diag_begin");
-		WriteCaptureDiagnosticsSidecar();
-		AppendStopTrace(L"stop.diag_done");
 #endif
+	}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	// Unconditionally: this used to sit inside the audio block, so a recording
+	// without audio produced no sidecar at all. The audio clients are still live
+	// here, so the audio counters are still captured when audio was used.
+	AppendStopTrace(L"stop.diag_begin");
+	WriteCaptureDiagnosticsSidecar();
+	AppendStopTrace(L"stop.diag_done");
+#endif
+	if (HasActiveAudioCapture())
+	{
 		if (gMicAudio.RecordClient)
 		{
 			AudioCapture_Stop(&gMicAudio);
