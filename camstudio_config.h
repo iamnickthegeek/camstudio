@@ -2211,7 +2211,8 @@ static void Config__Clamp(Config* C)
 {
 	// Values from a hand-edited INI or the number fields must never reach the
 	// scaler, the governor or the audio configuration out of range (B15).
-	if (C->VideoMaxFramerate < 1) C->VideoMaxFramerate = 1;
+	// 0 means "automatic": use the display/compositor rate. Only a real value
+	// is clamped; turning 0 into 1 fps would be a trap for a hand-edited INI.
 	if (C->VideoMaxFramerate > 240) C->VideoMaxFramerate = 240;
 	if (C->VideoMaxWidth > 16384) C->VideoMaxWidth = 16384;
 	if (C->VideoMaxHeight > 16384) C->VideoMaxHeight = 16384;
@@ -2226,9 +2227,18 @@ static void Config__Clamp(Config* C)
 	{
 		// Record the values the rest of the app will actually use, so an
 		// out-of-range INI leaves a trace of what was clamped.
+		WCHAR FpsText[16];
+		if (C->VideoMaxFramerate == 0)
+		{
+			StrCpyW(FpsText, L"auto");
+		}
+		else
+		{
+			StrFormat(FpsText, L"%u", C->VideoMaxFramerate);
+		}
 		WCHAR Text[160];
-		StrFormat(Text, L"config.values fps=%u size=%ux%u samplerate=%u channels=%u limits=%u/%u",
-			C->VideoMaxFramerate, C->VideoMaxWidth, C->VideoMaxHeight,
+		StrFormat(Text, L"config.values fps=%ls size=%ux%u samplerate=%u channels=%u limits=%u/%u",
+			FpsText, C->VideoMaxWidth, C->VideoMaxHeight,
 			C->AudioSamplerate, C->AudioChannels,
 			C->EnableLimitLength ? C->LimitLength : 0,
 			C->EnableLimitSize ? C->LimitSize : 0);
