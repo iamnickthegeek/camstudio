@@ -4196,9 +4196,26 @@ static void RecoverStaleRecordings(void)
 	WCHAR Recovered[RECOVERY_MAX_REPORT][MAX_PATH];
 	int RecoveredListed = 0;
 	int RecoveredTotal = 0;
-	int Unrecoverable = 0;
 	int Failed = 0;
 	int Active = 0;
+
+	// Only report an unrecoverable file when it is newer than the log. Without
+	// this, every launch appended the same "left untouched" summary and the
+	// log grew forever while the file stayed there.
+	WCHAR UnrecoverableList[RECOVERY_MAX_REPORT][MAX_PATH];
+	int UnrecoverableNew = 0;
+	FILETIME LogWriteTime = { 0 };
+	WCHAR LogPath[MAX_PATH];
+	if (lstrlenW(Folder) + lstrlenW(RECOVERY_LOG_NAME) + 2 < _countof(LogPath))
+	{
+		StrCpyW(LogPath, Folder);
+		PathAppendW(LogPath, RECOVERY_LOG_NAME);
+		WIN32_FILE_ATTRIBUTE_DATA LogAttributes;
+		if (GetFileAttributesExW(LogPath, GetFileExInfoStandard, &LogAttributes))
+		{
+			LogWriteTime = LogAttributes.ftLastWriteTime;
+		}
+	}
 
 	do
 	{
@@ -4226,7 +4243,14 @@ static void RecoverStaleRecordings(void)
 
 		if ((Data.nFileSizeHigh == 0 && Data.nFileSizeLow < 1024) || !IsFragmentedMp4File(Source))
 		{
-			Unrecoverable++;
+			if (CompareFileTime(&Data.ftLastWriteTime, &LogWriteTime) > 0)
+			{
+				if (UnrecoverableNew < RECOVERY_MAX_REPORT)
+				{
+					StrCpyNW(UnrecoverableList[UnrecoverableNew], Data.cFileName, MAX_PATH);
+				}
+				UnrecoverableNew++;
+			}
 			continue;
 		}
 
@@ -4236,7 +4260,6 @@ static void RecoverStaleRecordings(void)
 		int Length = lstrlenW(Base);
 		if (Length < 8)
 		{
-			Unrecoverable++;
 			continue;
 		}
 		Base[Length - 8] = 0;
@@ -4275,7 +4298,7 @@ static void RecoverStaleRecordings(void)
 	} while (FindNextFileW(Find, &Data));
 	FindClose(Find);
 
-	if (RecoveredTotal == 0 && Unrecoverable == 0 && Failed == 0 && Active == 0)
+	if (RecoveredTotal == 0 && UnrecoverableNew == 0 && Failed == 0 && Active == 0)
 	{
 		return;
 	}
@@ -4291,10 +4314,19 @@ static void RecoverStaleRecordings(void)
 		StrFormat(Line, L"recovered  (%d more files)", RecoveredTotal - RecoveredListed);
 		AppendRecoveryLog(Folder, Line);
 	}
-	if (Unrecoverable != 0)
+	if (UnrecoverableNew != 0)
 	{
-		StrFormat(Line, L"%d unfinished file(s) were left untouched because they are not in the crash-safe format.", Unrecoverable);
-		AppendRecoveryLog(Folder, Line);
+		int UnrecoverableListed = min(UnrecoverableNew, RECOVERY_MAX_REPORT);
+		for (int Index = 0; Index < UnrecoverableListed; Index++)
+		{
+			StrFormat(Line, L"unrecoverable  %ls  (not crash-safe; left untouched)", UnrecoverableList[Index]);
+			AppendRecoveryLog(Folder, Line);
+		}
+		if (UnrecoverableNew > UnrecoverableListed)
+		{
+			StrFormat(Line, L"unrecoverable  (%d more files)", UnrecoverableNew - UnrecoverableListed);
+			AppendRecoveryLog(Folder, Line);
+		}
 	}
 	if (Failed != 0)
 	{
