@@ -191,6 +191,10 @@ static WCHAR gHotkeyRegisterErrors[256];
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static UINT64 gDiagFrameCallbackCount;
 static UINT64 gDiagFrameCallbackMaxGap;
+static UINT64 gDiagFrameWorkTotal;
+static UINT64 gDiagFrameWorkCount;
+static UINT64 gDiagFrameLastEnter;
+static UINT64 gDiagFrameIntervalTotal;
 static UINT64 gDiagFrameCallbackLastTime;
 static UINT64 gDiagTraceNextHeartbeat;
 #endif
@@ -1624,6 +1628,18 @@ static void WriteCaptureDiagnosticsSidecar(void)
 	{
 		MaxCallbackGapMsec = MFllMulDiv(gDiagFrameCallbackMaxGap, 1000, gTickFreq.QuadPart, 0);
 	}
+	UINT64 CallbackWorkAvgUs = 0;
+	UINT64 CallbackIntervalAvgUs = 0;
+	if (gTickFreq.QuadPart != 0 && gDiagFrameWorkCount != 0)
+	{
+		CallbackWorkAvgUs = MFllMulDiv(gDiagFrameWorkTotal, 1000000,
+			gTickFreq.QuadPart * (LONGLONG)gDiagFrameWorkCount, 0);
+		if (gDiagFrameWorkCount > 1)
+		{
+			CallbackIntervalAvgUs = MFllMulDiv(gDiagFrameIntervalTotal, 1000000,
+				gTickFreq.QuadPart * (LONGLONG)(gDiagFrameWorkCount - 1), 0);
+		}
+	}
 
 	WCHAR Text[2048];
 	StrFormat(Text,
@@ -1634,6 +1650,8 @@ static void WriteCaptureDiagnosticsSidecar(void)
 		L"active_microphone=%u\r\n"
 		L"frame_callback_count=%llu\r\n"
 		L"frame_callback_max_gap_ms=%llu\r\n"
+		L"frame_callback_work_avg_us=%llu\r\n"
+		L"frame_callback_interval_avg_us=%llu\r\n"
 		L"video_duplicate_frames=%llu\r\n"
 		L"video_stream_ticks=%llu\r\n"
 		L"video_sample_wait_failures=%llu\r\n"
@@ -1656,6 +1674,8 @@ static void WriteCaptureDiagnosticsSidecar(void)
 		ActiveMicAudio ? 1u : 0u,
 		(unsigned long long)gDiagFrameCallbackCount,
 		(unsigned long long)MaxCallbackGapMsec,
+		(unsigned long long)CallbackWorkAvgUs,
+		(unsigned long long)CallbackIntervalAvgUs,
 		(unsigned long long)EncDiag.VideoDuplicateFrames,
 		(unsigned long long)EncDiag.VideoStreamTicks,
 		(unsigned long long)EncDiag.VideoSampleWaitFailures,
@@ -1811,6 +1831,15 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	{
 		RecordingMaxFramerate = 1;
 	}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Text[128];
+		StrFormat(Text, L"capture.compositor %u/%u effective=%u/%u",
+			Info.rateCompose.uiNumerator, Info.rateCompose.uiDenominator,
+			FramerateNum, FramerateDen);
+		AppendStopTrace(Text);
+	}
+#endif
 
 	if (gConfig.EnableAdaptiveGovernor)
 	{
@@ -1962,6 +1991,10 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	gDiagFrameCallbackCount = 0;
 	gDiagFrameCallbackMaxGap = 0;
+	gDiagFrameWorkTotal = 0;
+	gDiagFrameWorkCount = 0;
+	gDiagFrameLastEnter = 0;
+	gDiagFrameIntervalTotal = 0;
 	gDiagFrameCallbackLastTime = 0;
 	gDiagTraceNextHeartbeat = RecordingStartTime.QuadPart + gTickFreq.QuadPart;
 #endif
@@ -3558,6 +3591,10 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 		return true;
 	}
 
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	UINT64 DiagFrameEnter = NowQpc();
+#endif
+
 	UINT64 FrameTime;
 	BOOL DoEncode = TRUE;
 	BOOL GateSkip = FALSE;
@@ -3808,6 +3845,19 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 			return true;
 		}
 	}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		UINT64 DiagFrameWork = NowQpc() - DiagFrameEnter;
+		gDiagFrameWorkTotal += DiagFrameWork;
+		gDiagFrameWorkCount++;
+		if (gDiagFrameLastEnter != 0 && DiagFrameEnter > gDiagFrameLastEnter)
+		{
+			gDiagFrameIntervalTotal += DiagFrameEnter - gDiagFrameLastEnter;
+		}
+		gDiagFrameLastEnter = DiagFrameEnter;
+	}
+#endif
 	return true;
 }
 
