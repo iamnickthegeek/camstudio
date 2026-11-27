@@ -69,6 +69,17 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define STOP_AUDIO_LOCK_WAIT_MS 1000
 #define STOP_AUDIO_DRAIN_BUDGET_MS 2000
 
+// The adaptive governor measures one window. A rate change starts a new window
+// so a decision is never made from a mix of the old and new rate.
+#define ADAPTIVE_WINDOW_SECONDS 5
+
+// A window at or above this many unexpected drops lowers the rate; a window
+// below the clean threshold raises it proportionally. The gap between them is
+// hysteresis so a rate cannot oscillate every window.
+#define ADAPTIVE_DROP_LOWER_THRESHOLD 0.05f
+#define ADAPTIVE_CLEAN_RAISE_THRESHOLD 0.01f
+#define ADAPTIVE_RECOVER_DIVISOR 4
+
 #define HOT_RECORD_WINDOW  1
 #define HOT_RECORD_MONITOR 2
 #define HOT_RECORD_REGION  3
@@ -121,8 +132,10 @@ static DWORD gRecordingAdaptiveFramerate;
 static DWORD gRecordingAdaptiveMinFramerate;
 static DWORD gRecordingAdaptiveMaxFramerate;
 static UINT64 gRecordingAdaptiveWindowStart;
-static DWORD gRecordingAdaptiveWindowFrames;
-static DWORD gRecordingAdaptiveWindowDrops;
+static DWORD gRecordingAdaptiveWindowCallbacks;
+static DWORD gRecordingAdaptiveWindowEncodes;
+static DWORD gRecordingAdaptiveWindowGateSkips;
+static DWORD gRecordingAdaptiveWindowEncoderDrops;
 static EXECUTION_STATE gRecordingState;
 static WCHAR gRecordingPath[MAX_PATH];
 static WCHAR gRecordingTempPath[MAX_PATH];
@@ -234,6 +247,15 @@ static DWORD GetAudioBufferPressurePercent(void)
 	return (DWORD)(((UINT64)MaxBuffered * 100) / MaxCapacity);
 }
 
+static void ResetAdaptiveWindow(void)
+{
+	gRecordingAdaptiveWindowStart = 0;
+	gRecordingAdaptiveWindowCallbacks = 0;
+	gRecordingAdaptiveWindowEncodes = 0;
+	gRecordingAdaptiveWindowGateSkips = 0;
+	gRecordingAdaptiveWindowEncoderDrops = 0;
+}
+
 static void ApplyAudioPressureGovernor(void)
 {
 	if (!gConfig.EnableAdaptiveGovernor || gRecordingAdaptiveFramerate == 0 || !HasActiveAudioCapture())
@@ -241,6 +263,7 @@ static void ApplyAudioPressureGovernor(void)
 		return;
 	}
 
+	DWORD Previous = gRecordingAdaptiveFramerate;
 	DWORD BufferedPercent = GetAudioBufferPressurePercent();
 	if (BufferedPercent >= 75)
 	{
@@ -252,6 +275,22 @@ static void ApplyAudioPressureGovernor(void)
 		DWORD Step = max(1u, gRecordingAdaptiveFramerate / 4);
 		DWORD Next = gRecordingAdaptiveFramerate > Step ? gRecordingAdaptiveFramerate - Step : gRecordingAdaptiveMinFramerate;
 		gRecordingAdaptiveFramerate = max(gRecordingAdaptiveMinFramerate, Next);
+	}
+
+	if (gRecordingAdaptiveFramerate != Previous)
+	{
+		// The clamp is a different cause of a rate change than the drop
+		// window, so start a fresh window; otherwise the old window's numbers
+		// would be judged against the new rate.
+		ResetAdaptiveWindow();
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		{
+			WCHAR Text[128];
+			StrFormat(Text, L"encoder.audio_clamp %u->%u pressure=%u",
+				Previous, gRecordingAdaptiveFramerate, BufferedPercent);
+			AppendStopTrace(Text);
+		}
+#endif
 	}
 }
 
@@ -1871,9 +1910,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	gDiagFrameCallbackLastTime = 0;
 	gDiagTraceNextHeartbeat = RecordingStartTime.QuadPart + gTickFreq.QuadPart;
 #endif
-	gRecordingAdaptiveWindowStart = 0;
-	gRecordingAdaptiveWindowFrames = 0;
-	gRecordingAdaptiveWindowDrops = 0;
+	ResetAdaptiveWindow();
 	ScreenCapture_Start(&gCapture, gConfig.MouseCursor, gConfig.ShowRecordingBorder);
 
 	if (HasActiveAudioCapture())
@@ -3468,6 +3505,7 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 
 	UINT64 FrameTime;
 	BOOL DoEncode = TRUE;
+	BOOL GateSkip = FALSE;
 	BOOL TrackAdaptive = FALSE;
 	DWORD LimitFramerate;
 
@@ -3511,19 +3549,29 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 			// elapsed * (old rate / new rate - 1) seconds.
 			gRecordingNextEncode = FrameTime * LimitFramerate;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-			if (gRecordingEncodeFramerate != 0)
 			{
 				WCHAR Text[96];
-				StrFormat(Text, L"encoder.rate_change %u->%u", gRecordingEncodeFramerate, LimitFramerate);
+				if (gRecordingEncodeFramerate != 0)
+				{
+					StrFormat(Text, L"encoder.rate_change %u->%u", gRecordingEncodeFramerate, LimitFramerate);
+				}
+				else
+				{
+					StrFormat(Text, L"encoder.rate_start %u", LimitFramerate);
+				}
 				AppendStopTrace(Text);
 			}
 #endif
 			gRecordingEncodeFramerate = LimitFramerate;
+			// Judge the new rate on its own window, not on numbers collected
+			// while the old rate was in force.
+			ResetAdaptiveWindow();
 		}
 
 		if (FrameTime * LimitFramerate < gRecordingNextEncode)
 		{
 			DoEncode = FALSE;
+			GateSkip = TRUE;
 		}
 		else
 		{
@@ -3581,32 +3629,86 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 			{
 				gRecordingAdaptiveWindowStart = FrameTime;
 			}
-			gRecordingAdaptiveWindowFrames++;
+			gRecordingAdaptiveWindowCallbacks++;
+			if (DoEncode)
+			{
+				gRecordingAdaptiveWindowEncodes++;
+			}
+			if (GateSkip)
+			{
+				gRecordingAdaptiveWindowGateSkips++;
+			}
 			if (Dropped)
 			{
-				gRecordingAdaptiveWindowDrops++;
+				gRecordingAdaptiveWindowEncoderDrops++;
 			}
 
-			if (FrameTime - gRecordingAdaptiveWindowStart >= 5ULL * gTickFreq.QuadPart)
+			UINT64 Elapsed = FrameTime - gRecordingAdaptiveWindowStart;
+			if (Elapsed >= (UINT64)ADAPTIVE_WINDOW_SECONDS * gTickFreq.QuadPart)
 			{
-				if (gRecordingAdaptiveWindowFrames > 0)
+				if (gRecordingAdaptiveWindowCallbacks > 0)
 				{
-					float DropRatio = (float)gRecordingAdaptiveWindowDrops / (float)gRecordingAdaptiveWindowFrames;
-					if (DropRatio > 0.05f && gRecordingAdaptiveFramerate > gRecordingAdaptiveMinFramerate)
-					{
-						DWORD Step = max(1, gRecordingAdaptiveFramerate / 10);
-						DWORD Next = gRecordingAdaptiveFramerate > Step ? gRecordingAdaptiveFramerate - Step : gRecordingAdaptiveMinFramerate;
-						gRecordingAdaptiveFramerate = max(gRecordingAdaptiveMinFramerate, Next);
-					}
-					else if (DropRatio < 0.01f && gRecordingAdaptiveFramerate < gRecordingAdaptiveMaxFramerate)
-					{
-						gRecordingAdaptiveFramerate = min(gRecordingAdaptiveMaxFramerate, gRecordingAdaptiveFramerate + 1);
-					}
-				}
+					DWORD Callbacks = gRecordingAdaptiveWindowCallbacks;
+					DWORD Encodes = gRecordingAdaptiveWindowEncodes;
+					DWORD GateSkips = gRecordingAdaptiveWindowGateSkips;
+					DWORD EncoderDrops = gRecordingAdaptiveWindowEncoderDrops;
+					DWORD Rate = gRecordingAdaptiveFramerate;
 
-				gRecordingAdaptiveWindowStart = FrameTime;
-				gRecordingAdaptiveWindowFrames = 0;
-				gRecordingAdaptiveWindowDrops = 0;
+					// A skip caused by the chosen rate being below the desktop
+					// refresh is expected: that is what a frame limit does. Only
+					// skips beyond the chosen rate's share mean the recording is
+					// really falling behind, so only those count as drops here.
+					DWORD ExpectedEncodes = (DWORD)((UINT64)Rate * Elapsed / (UINT64)gTickFreq.QuadPart);
+					if (ExpectedEncodes > Callbacks)
+					{
+						ExpectedEncodes = Callbacks;
+					}
+					DWORD ExpectedSkips = Callbacks - ExpectedEncodes;
+					DWORD UnexpectedSkips = GateSkips > ExpectedSkips ? GateSkips - ExpectedSkips : 0;
+					DWORD Drops = EncoderDrops + UnexpectedSkips;
+					float DropRatio = (float)Drops / (float)Callbacks;
+					// While audio is backed up, recovery would only fight the
+					// audio clamp; let the buffer clear first.
+					BOOL AudioPressure = HasActiveAudioCapture() && GetAudioBufferPressurePercent() >= 50;
+					LPCWSTR Action = L"hold";
+
+					if (DropRatio > ADAPTIVE_DROP_LOWER_THRESHOLD && Rate > gRecordingAdaptiveMinFramerate)
+					{
+						DWORD Step = max(1, Rate / 10);
+						DWORD Next = Rate > Step ? Rate - Step : gRecordingAdaptiveMinFramerate;
+						gRecordingAdaptiveFramerate = max(gRecordingAdaptiveMinFramerate, Next);
+						Action = L"down";
+					}
+					else if (DropRatio < ADAPTIVE_CLEAN_RAISE_THRESHOLD &&
+						Rate < gRecordingAdaptiveMaxFramerate && !AudioPressure)
+					{
+						// Close part of the gap each clean window, so recovering
+						// from the floor takes seconds instead of minutes.
+						DWORD Gap = gRecordingAdaptiveMaxFramerate - Rate;
+						DWORD Step = max(1, Gap / ADAPTIVE_RECOVER_DIVISOR);
+						gRecordingAdaptiveFramerate = min(gRecordingAdaptiveMaxFramerate, Rate + Step);
+						Action = L"up";
+					}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+					{
+						WCHAR Text[256];
+						StrFormat(Text,
+							L"encoder.governor rate=%u callbacks=%u encoded=%u gate=%u unexpected=%u drops=%u ratio=%u%% audio=%u action=%ls",
+							Rate, Callbacks, Encodes, GateSkips, UnexpectedSkips, Drops,
+							(unsigned)(DropRatio * 100.0f + 0.5f), AudioPressure ? 1u : 0u, Action);
+						AppendStopTrace(Text);
+					}
+#endif
+
+					// The gate rescales the frame schedule on the next callback;
+					// this makes that callback start the new window as well.
+					ResetAdaptiveWindow();
+				}
+				else
+				{
+					gRecordingAdaptiveWindowStart = FrameTime;
+				}
 			}
 		}
 		LeaveCriticalSection(&gVideoEncodeLock);
