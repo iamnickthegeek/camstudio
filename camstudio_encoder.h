@@ -2014,8 +2014,12 @@ static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
 			EncoderWorkItem Item;
 			BOOL DidWork = FALSE;
 
-			// Video first. A congested audio queue must never stop the picture.
-			if (Encoder__DequeueVideo(Encoder, &Item))
+			// Drain all queued video first. The old loop took one video and then
+			// one audio item; an audio retry can block for 50 ms, during which
+			// video samples stay checked out and capture drops frames. Under
+			// sustained audio backpressure that starves the picture, so give
+			// video strict priority and accept more audio drops instead.
+			while (Encoder__DequeueVideo(Encoder, &Item))
 			{
 				Encoder__ProcessItem(Encoder, &Item);
 				atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
