@@ -131,6 +131,7 @@ static UINT64 gRecordingNextEncode;
 static DWORD gRecordingEncodeFramerate;
 static UINT64 gRecordingNextTooltip;
 static UINT64 gRecordingStartTime;
+static UINT64 gRecordingMediaStartTime;
 static UINT64 gRecordingPauseStartTime;
 static UINT64 gRecordingPausedTime;
 static DWORD gRecordingAdaptiveFramerate;
@@ -1928,6 +1929,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	LARGE_INTEGER RecordingStartTime;
 	QueryPerformanceCounter(&RecordingStartTime);
 	gRecordingStartTime = RecordingStartTime.QuadPart;
+	gRecordingMediaStartTime = 0;
 	gRecordingPaused = FALSE;
 	gRecordingPauseStartTime = 0;
 	gRecordingPausedTime = 0;
@@ -3128,10 +3130,11 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 
 					// Frame callbacks can stall for long periods (e.g. overlay/protected video);
 					// keep timed recording limits enforced by wall-clock time as a fallback.
-					if (gConfig.EnableLimitLength && gConfig.LimitLength > 0 && gRecordingStartTime != 0)
+					UINT64 TimerLimitStart = gRecordingMediaStartTime != 0 ? gRecordingMediaStartTime : gRecordingStartTime;
+					if (gConfig.EnableLimitLength && gConfig.LimitLength > 0 && TimerLimitStart != 0)
 					{
 						UINT64 LengthLimit = (UINT64)gConfig.LimitLength * gTickFreq.QuadPart;
-						if (RecordingTime >= gRecordingStartTime && RecordingTime - gRecordingStartTime >= LengthLimit)
+						if (RecordingTime >= TimerLimitStart && RecordingTime - TimerLimitStart >= LengthLimit)
 						{
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 							AppendStopTrace(L"timer.limit_stop");
@@ -3647,6 +3650,13 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 			gRecordingDroppedFrames++;
 			Dropped = TRUE;
 		}
+		else if (gRecordingMediaStartTime == 0)
+		{
+			// The first picture is in the encoder. A timed recording counts its
+			// length from here, not from the button press, so capture startup
+			// does not eat part of a short recording.
+			gRecordingMediaStartTime = FrameTime;
+		}
 		WriteFailed = InterlockedCompareExchange(&gEncoder.WriteFailed, 0, 0) != 0;
 		if (WriteFailed)
 		{
@@ -3762,11 +3772,11 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 
 		if (gConfig.EnableLimitLength && gConfig.LimitLength > 0)
 		{
-			// Count from the recording start, not from the first captured frame:
-			// the encoder thread sets StartTime asynchronously now, and a frame
-			// can arrive before it has done so.
-			if (gRecordingStartTime != 0 && FrameTime >= gRecordingStartTime &&
-				FrameTime - gRecordingStartTime >= (UINT64)(gConfig.LimitLength * gTickFreq.QuadPart))
+			// Count from the first picture once there is one; before that, from
+			// the wall-clock start so a capture that never delivers still stops.
+			UINT64 LimitStart = gRecordingMediaStartTime != 0 ? gRecordingMediaStartTime : gRecordingStartTime;
+			if (LimitStart != 0 && FrameTime >= LimitStart &&
+				FrameTime - LimitStart >= (UINT64)(gConfig.LimitLength * gTickFreq.QuadPart))
 			{
 				Stop = TRUE;
 			}

@@ -37,6 +37,25 @@ Two separate things are visible:
    short clip. The video stream is also ~0.13–0.17 s shorter than requested
    because its presentation starts at 0.133 and the stop leaves a small tail.
 
+## Fix applied
+
+Timed recordings now count their length from the first captured picture
+instead of the moment the button is pressed. `gRecordingMediaStartTime` is set
+when the first frame is accepted by the encoder; the frame-limit and the
+wall-clock fallback both measure from it (falling back to the button press only
+if no picture ever arrives).
+
+Measured with an 8 s request and no load:
+
+| | Before | After |
+|---|---|---|
+| 8 s video-only | 7.30 s | **7.87 s** |
+| 8 s mic+system | 7.53 s | **7.88 s** |
+
+With fullscreen load the first frame timestamp is already backdated, so the
+5 s tests were unchanged (4.83 s). The remaining ~0.13 s at 30 fps is the
+B-frame presentation delay below.
+
 ## Attempted fix that is not viable
 
 Setting `CODECAPI_AVEncMPVDefaultBPictureCount` to 0 removes the delay and the
