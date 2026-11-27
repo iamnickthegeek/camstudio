@@ -1,6 +1,19 @@
 Changelog
 =========
 
+##### 2026.11.27 (3.2.4)
+ * version 3.2.4: stop can no longer hang, and a crash, kill or logoff no longer loses the recording
+ * run every encoder and sink-writer call on one owner thread; capture, audio and the update tick only enqueue work, so a stuck encoder can no longer block the window or the stop path
+ * bound every stop wait (producers 2 s, audio lock 1 s, audio drain 2 s, encoder join 4 s); if the encoder cannot finish, keep the unfinished file, close the app and tell the user instead of leaving the process hung
+ * a stalled encoder now ends the recording early after 8 s of no progress and keeps the file; the app closes if the encoder cannot be finalized
+ * write H.264 recordings as fragmented MP4 by default; the file is playable up to its last complete fragment even when finalize never runs, so a crash, Task Manager kill or logoff no longer costs the whole recording
+ * recover unfinished `*.tmp.mp4` files at startup: files that contain valid fragments are renamed to `.mp4`, listed in `RECOVERED-RECORDINGS.txt` and shown in one dialog; files that are not crash-safe are left untouched and noted
+ * stop no longer drains a full audio queue: queued audio is dropped at stop so the file is finalized within the 4 s budget (the audio tail becomes a gap)
+ * give audio and video separate work queues and process video first, so audio backpressure cannot freeze the picture; long mic+system recordings now finish instead of failing at stop
+ * reduce the per-audio-block backpressure retry from 8x25 ms to 2x25 ms so audio cannot monopolise the encoder thread
+ * log the stop stages, encoder rate changes, audio drops and the queued-item count at stop under capture diagnostics
+ * known issues: fragmented MP4 applies to H.264 only (HEVC/AV1 stay standard MP4 and are not crash-safe); under a 5-minute 1080p60 capture with fullscreen 1080p60 playback and both audio streams, the last ~16 s of video can freeze while audio continues; a rename/finalize error in a CLI one-shot can still show a modal dialog and block the script; the adaptive governor's recovery (B7/N1) is unchanged
+
 ##### 2026.11.27 (3.2.3)
  * version 3.2.3: two fixes for recordings that were lost on the integrated GPU
  * fill missed frames with a stream tick instead of copying the last frame on the GPU; the copy could block inside the Intel driver while the display was changing, held the encoder lock, and left stop waiting forever

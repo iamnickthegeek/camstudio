@@ -6,7 +6,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 
 ## Status
 
-- Current release: CamStudio 3.2.3, November 2026 — saves no longer lost on the integrated GPU, and a frame-schedule fix; 3.2.0 was the first public source release
+- Current release: CamStudio 3.2.4, November 2026 — stop can no longer hang, recordings are crash-safe by default, and unfinished files are recovered at startup; 3.2.0 was the first public source release
 - Previous: CamStudio 3.1 beta (March 2026); CamStudio 3.0 (March 2025)
 - Supported platforms: Windows 10 version 1903 or later, and Windows 11
 - Architecture: 64-bit
@@ -21,7 +21,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - AAC and FLAC audio encoding
 - Configurable output folder and optional "open when finished" behavior
 - Recording limits by duration or file size
-- Fragmented MP4 support for safer interrupted recordings
+- Fragmented MP4 by default for H.264, so a crash, kill or logoff keeps the recording playable; unfinished files are renamed and listed at next launch
 - Resolution, frame rate, bitrate, and scaling controls
 - Window capture options including client-area-only capture, rounded-corner preservation, and recording border controls
 - Lightweight tray-based workflow with a small resource footprint
