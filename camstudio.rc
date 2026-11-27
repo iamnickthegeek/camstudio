@@ -6,8 +6,8 @@
 
 // Keep these numbers in sync with CAMSTUDIO_VERSION in camstudio.h
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION    3,2,4,0
- PRODUCTVERSION 3,2,4,0
+ FILEVERSION    3,3,0,0
+ PRODUCTVERSION 3,3,0,0
  FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
  FILEFLAGS      0x0L
  FILEOS         VOS_NT_WINDOWS32
@@ -20,12 +20,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName",      "camstudio.org"
             VALUE "FileDescription",  "CamStudio screen recorder"
-            VALUE "FileVersion",      "3.2.4.0"
+            VALUE "FileVersion",      "3.3.0.0"
             VALUE "InternalName",     "CamStudio"
             VALUE "LegalCopyright",   "CamStudio name originates with Rendersoft Software. Engine: wcap, public domain. See NOTICE."
             VALUE "OriginalFilename", "camstudio-x64.exe"
             VALUE "ProductName",      "CamStudio"
-            VALUE "ProductVersion",   "3.2.4.0"
+            VALUE "ProductVersion",   "3.3.0.0"
             VALUE "Comments",         "Free software under the GNU GPL v2 or later. ABSOLUTELY NO WARRANTY. See LICENSE and NOTICE."
         END
     END

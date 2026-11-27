@@ -1,6 +1,19 @@
 Changelog
 =========
 
+##### 2026.11.27 (3.3.0)
+ * version 3.3.0: smoother capture under load, steadier audio sync, and safer defaults
+ * adaptive governor: count real drops (encoder refusals and frame-limit skips beyond the chosen rate), recover proportionally, reset the window on a rate change and log the chosen rate; a deliberate fps cap is no longer mistaken for overload, so a 30 fps cap on a 60 Hz desktop still records 30 fps
+ * audio: take the 0.5 mix headroom from the configuration instead of whether both streams had a block, removing the 6 dB pump; preserve gaps when the capture ring drops audio or the device skips, so audio no longer creeps ahead of video
+ * encoder worker: finish all queued video before audio; the 5-minute 1080p60 mic+system loaded case now writes 299.9 s of video instead of 290.3 s, holds 60 fps with zero sample waits, and cuts audio drops from 2,928 to 1,622. Audio can drop sooner under sustained backpressure
+ * CLI one-shots never block on a modal dialog; exit 0 on a normal save, 1 for bad arguments, 2 when recording cannot start, 3 when it ends with a problem. They can run alongside the tray app (separate window class, no tray icon); the startup recovery scan skips files another instance is still recording
+ * diagnostics are off by default: no run trace, `.diag.txt` or `.stoptrace.txt` unless "Write diagnostic logs" is enabled in Settings, Diagnostics. The delete action removes the known log files after confirmation; existing files are left alone; `RECOVERED-RECORDINGS.txt` is always kept; enabled traces rotate at 4 MB
+ * clamp hand-edited config: fps 1..240 (0 = automatic), width/height to 16384, samplerate to 44100/48000, channels to 1/2; reject empty combo selections; LimitLength=0 and LimitSize=0 mean disabled
+ * remove the dead AudioMixMode=1 dual-track option; the microphone is always mixed into the single audio track
+ * report each unrecoverable `.tmp.mp4` once in `RECOVERED-RECORDINGS.txt` instead of repeating the summary on every launch
+ * keep audio, near-overflow and encoder audio-drop counters in all builds, including when diagnostics are compiled out
+ * known issues: 30 fps recordings start with a ~0.13 s encoder B-frame delay (audio leads the first picture; see `docs/2026-11-27-short-recording-offset.md`); under an extreme 5-minute 60 fps load some system audio can still drop; 4K delivery is ~20-30 fps on the Intel UHD 630 test machine because of WGC frame delivery, not the encoder; logoff, true disk-full and AMD hardware remain untested
+
 ##### 2026.11.27 (3.2.4)
  * version 3.2.4: stop can no longer hang, and a crash, kill or logoff no longer loses the recording
  * run every encoder and sink-writer call on one owner thread; capture, audio and the update tick only enqueue work, so a stuck encoder can no longer block the window or the stop path

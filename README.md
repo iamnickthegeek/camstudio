@@ -6,7 +6,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 
 ## Status
 
-- Current release: CamStudio 3.2.4, November 2026 — stop can no longer hang, recordings are crash-safe by default, and unfinished files are recovered at startup; 3.2.0 was the first public source release
+- Current release: CamStudio 3.3.0, November 2026 — the adaptive frame rate now reacts and recovers correctly, audio keeps sync under pressure, video is prioritised under load, diagnostics are off by default, and CLI one-shots can run alongside the tray app; 3.2.0 was the first public source release
 - Previous: CamStudio 3.1 beta (March 2026); CamStudio 3.0 (March 2025)
 - Supported platforms: Windows 10 version 1903 or later, and Windows 11
 - Architecture: 64-bit
