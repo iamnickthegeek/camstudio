@@ -32,8 +32,8 @@ static inline float fminf(float a, float b) { return (a < b) ? a : b; }
 
 #define CAMSTUDIO_TITLE L"CamStudio"
 #define CAMSTUDIO_URL   L"https://camstudio.org/"
-#define CAMSTUDIO_VERSION "3.2.2"
-#define CAMSTUDIO_VERSION_W L"3.2.2"
+#define CAMSTUDIO_VERSION "3.2.3"
+#define CAMSTUDIO_VERSION_W L"3.2.3"
 #define CAMSTUDIO_UPDATE_METADATA_URL L"https://camstudio.org/latest.txt"
 
 #ifndef CAMSTUDIO_ENABLE_DUAL_TRACK

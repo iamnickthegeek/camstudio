@@ -1,6 +1,13 @@
 Changelog
 =========
 
+##### 2026.11.27 (3.2.3)
+ * version 3.2.3: two fixes for recordings that were lost on the integrated GPU
+ * fill missed frames with a stream tick instead of copying the last frame on the GPU; the copy could block inside the Intel driver while the display was changing, held the encoder lock, and left stop waiting forever
+ * rescale the frame schedule when the adaptive governor changes the rate; before, a rate drop rejected every following frame and the recording ended at that point, with no warning
+ * log `encoder.rate_change` under capture diagnostics
+ * known issue: the adaptive governor only counts frames the encoder refuses, not frames the frame limit rejects, so it rarely lowers the rate; and stop can still hang under sustained heavy encode load (4K capture, or encoding far above the configured frame rate). Both are tracked separately and are not regressions in this release
+
 ##### 2026.11.26 (3.2.2)
  * version 3.2.2: report save failures instead of presenting broken files as normal saves
  * only rename the temporary file when the encoder finishes it; otherwise keep the `.tmp` and show its path
