@@ -158,6 +158,7 @@ static BOOL gCliMinimize;
 static WCHAR gCliOutputPath[MAX_PATH];
 static int gExitCode;
 static volatile LONG gRecordingEncoderStalled;
+static BOOL gStopUnsafeToJoinWorkers;
 static WCHAR gHotkeyRegisterErrors[256];
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static UINT64 gDiagFrameCallbackCount;
@@ -1902,6 +1903,8 @@ static void StopRecording(void)
 	(void)ProducersIdle;
 #endif
 
+	BOOL AudioLockHeld = FALSE;
+
 	if (HasActiveAudioCapture())
 	{
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
@@ -1911,6 +1914,7 @@ static void StopRecording(void)
 		// freeze the window on the way out.
 		if (EnterAudioEncodeLockWithTimeout(STOP_AUDIO_LOCK_WAIT_MS))
 		{
+			AudioLockHeld = TRUE;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 			AppendStopTrace(L"stop.audio_lock_acquired");
 #endif
@@ -1951,7 +1955,10 @@ static void StopRecording(void)
 	WriteCaptureDiagnosticsSidecar();
 	AppendStopTrace(L"stop.diag_done");
 #endif
-	if (HasActiveAudioCapture())
+	// Only tear down the audio clients if we actually own them. A timed-out
+	// acquire means the audio thread is still inside them; touching them then
+	// would be a use-after-free, so the recording is abandoned instead.
+	if (AudioLockHeld && HasActiveAudioCapture())
 	{
 		if (gMicAudio.RecordClient)
 		{
@@ -1973,8 +1980,25 @@ static void StopRecording(void)
 	// Bounded join: the encoder thread empties the queue and finalizes. If it
 	// stopped making progress inside MF, stop fails after the deadline and the
 	// unreadable .tmp is kept instead of hanging the app.
-	BOOL Finalized = Encoder_Stop(&gEncoder);
-	BOOL EncoderTimedOut = gEncoder.StopTimedOut;
+	BOOL Finalized = FALSE;
+	BOOL EncoderTimedOut = FALSE;
+	if (!ProducersIdle || (HasActiveAudioCapture() && !AudioLockHeld))
+	{
+		// A producer or the audio thread still owns encoder/client resources.
+		// Finalizing would race it, so leave everything alive and exit instead.
+		gStopUnsafeToJoinWorkers = TRUE;
+		Encoder_Abandon(&gEncoder);
+		EncoderTimedOut = TRUE;
+	}
+	else
+	{
+		Finalized = Encoder_Stop(&gEncoder);
+		EncoderTimedOut = gEncoder.StopTimedOut;
+		if (EncoderTimedOut)
+		{
+			gStopUnsafeToJoinWorkers = TRUE;
+		}
+	}
 	BOOL HaveContent = EncoderTimedOut ? FALSE : gEncoder.VideoHaveLastFrame;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(EncoderTimedOut ? L"stop.encoder_stop_timeout" : L"stop.encoder_stop_done");
@@ -2640,6 +2664,15 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		if (gRecording)
 		{
 			StopRecording();
+		}
+		// If a producer could not be stopped, a worker thread may still be
+		// inside a lock or client we would otherwise tear down. Do not join it:
+		// quit and let process exit reclaim everything.
+		if (gStopUnsafeToJoinWorkers)
+		{
+			RemoveTrayIcon(Window);
+			PostQuitMessage(0);
+			return 0;
 		}
 		gAudioEncodeThreadStop = TRUE;
 		gVideoUpdateThreadStop = TRUE;

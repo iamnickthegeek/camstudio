@@ -26,7 +26,7 @@
 // producers (capture, video update, audio) only enqueue work, so a call that
 // stops making progress can no longer block capture, audio or the UI thread.
 #define ENCODER_WORK_QUEUE_CAPACITY 128
-#define ENCODER_STOP_JOIN_MS 5000
+#define ENCODER_STOP_JOIN_MS 4000
 #define ENCODER_STALL_TIMEOUT_MS 8000
 
 enum
@@ -185,6 +185,7 @@ EncoderConfig;
 static void Encoder_Init(Encoder* Encoder);
 static BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config);
 static BOOL Encoder_Stop(Encoder* Encoder);
+static void Encoder_Abandon(Encoder* Encoder);
 static BOOL Encoder_IsStalled(Encoder* Encoder);
 static void Encoder_GetStatsSnapshot(Encoder* Encoder, DWORD* Bitrate, DWORD* LengthMsec, UINT64* FileSize);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
@@ -1390,14 +1391,16 @@ BOOL Encoder_Stop(Encoder* Encoder)
 		return FALSE;
 	}
 
-	// Stop accepting new work first, under the same lock the producers use, so
-	// an item either precedes the drain or is rejected. Then let the worker
-	// empty the queue and finalize, with a deadline. A writer call that never
-	// returns must not turn stop into an unkillable state again.
-	EnterCriticalSection(&Encoder->QueueLock);
+	// Stop accepting new work, then let the worker empty the queue and
+	// finalize, with a deadline. A writer call that never returns must not turn
+	// stop into an unkillable state again.
+	//
+	// No lock here on purpose: the queue lock is only ever held for a few
+	// instructions, but taking it would be another unbounded wait if the worker
+	// wedged at exactly that point. The flags are atomic, and any item that
+	// races in is still processed by the drain loop.
 	InterlockedExchange(&Encoder->QueueAccepting, 0);
 	InterlockedExchange(&Encoder->DrainRequested, 1);
-	LeaveCriticalSection(&Encoder->QueueLock);
 	SetEvent(Encoder->WorkerEvent);
 
 	if (WaitForSingleObject(Encoder->WorkerThread, ENCODER_STOP_JOIN_MS) != WAIT_OBJECT_0)
@@ -1990,6 +1993,16 @@ static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
 		CoUninitialize();
 	}
 	return 0;
+}
+
+static void Encoder_Abandon(Encoder* Encoder)
+{
+	// A producer or the worker is still using the encoder. Stop accepting work
+	// and never touch any of its resources again; the process exits with the
+	// thread abandoned and the unfinished .tmp on disk.
+	InterlockedExchange(&Encoder->QueueAccepting, 0);
+	Encoder->Abandoned = TRUE;
+	Encoder->StopTimedOut = TRUE;
 }
 
 BOOL Encoder_IsStalled(Encoder* Encoder)
