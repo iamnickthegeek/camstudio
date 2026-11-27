@@ -80,6 +80,11 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define ADAPTIVE_CLEAN_RAISE_THRESHOLD 0.01f
 #define ADAPTIVE_RECOVER_DIVISOR 4
 
+// A source-time jump larger than this means the ring dropped a block or the
+// device skipped one. The audio clock is advanced to the source time so the
+// gap is preserved instead of shortening the audio timeline (B9).
+#define AUDIO_CLOCK_GAP_MS 20
+
 #define HOT_RECORD_WINDOW  1
 #define HOT_RECORD_MONITOR 2
 #define HOT_RECORD_REGION  3
@@ -144,6 +149,8 @@ static BYTE* gAudioMixBuffer;
 static UINT32 gAudioMixBufferSize;
 static UINT64 gAudioOutputTime;
 static UINT64 gAudioOutputRemainder;
+static UINT64 gAudioClockJumpCount;
+static UINT64 gAudioClockJumpTotalMs;
 static DWORD gPendingCaptureHotkey;
 static DWORD gStartDelayRemaining;
 static BOOL gStartDelayOverlayVisible;
@@ -900,10 +907,9 @@ static BOOL EnsureAudioMixBuffer(UINT32 Size)
 	return TRUE;
 }
 
-static void MixAudioFrames(BYTE* Output, const BYTE* System, const BYTE* Mic, UINT32 FrameCount, UINT32 Channels, UINT16 BitsPerSample, float MicGain)
+static void MixAudioFrames(BYTE* Output, const BYTE* System, const BYTE* Mic, UINT32 FrameCount, UINT32 Channels, UINT16 BitsPerSample, float MicGain, float MixScale)
 {
 	UINT32 SampleCount = FrameCount * Channels;
-	float MixScale = (System && Mic) ? 0.5f : 1.0f;
 	if (BitsPerSample == 32)
 	{
 		float* Out = (float*)Output;
@@ -1062,6 +1068,29 @@ static BOOL SubmitMixedAudioSamples(const void* Samples, UINT32 Frames, UINT64 S
 		gAudioOutputTime = SourceTime;
 		gAudioOutputRemainder = 0;
 	}
+	else if (gTickFreq.QuadPart != 0 &&
+		SourceTime > gAudioOutputTime + (UINT64)AUDIO_CLOCK_GAP_MS * (UINT64)gTickFreq.QuadPart / 1000)
+	{
+		// The capture ring dropped a block or the device skipped one. Move the
+		// output clock to the source time and leave the gap, instead of placing
+		// the next block immediately after the previous one. Shortening the
+		// audio timeline is what made audio creep ahead of video (B9).
+		UINT64 Gap = SourceTime - gAudioOutputTime;
+		gAudioClockJumpCount++;
+		gAudioClockJumpTotalMs += MFllMulDiv(Gap, 1000, gTickFreq.QuadPart, 0);
+		gAudioOutputTime = SourceTime;
+		gAudioOutputRemainder = 0;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		if (gAudioClockJumpCount <= 8)
+		{
+			WCHAR Text[128];
+			StrFormat(Text, L"audio.clock_jump gap_ms=%llu total_ms=%llu",
+				(unsigned long long)MFllMulDiv(Gap, 1000, gTickFreq.QuadPart, 0),
+				(unsigned long long)gAudioClockJumpTotalMs);
+			AppendStopTrace(Text);
+		}
+#endif
+	}
 
 	// Only enqueues; the writer call happens on the encoder thread.
 	BOOL Accepted = Encoder_NewSamples(&gEncoder, Samples, Frames, gAudioOutputTime, gTickFreq.QuadPart);
@@ -1104,6 +1133,12 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 	{
 		HaveMic = FALSE;
 	}
+
+	// The 0.5 headroom follows the configuration, not whether both streams
+	// happened to have a block this iteration. Scaling by data presence was
+	// the 6 dB pump on every alignment split (B8).
+	BOOL TwoStreamMix = HaveSystem && HaveMic && !DualTrack;
+	float MixScale = TwoStreamMix ? 0.5f : 1.0f;
 
 	float MicGain = (float)min(200, gConfig.MicrophoneVolume) / 100.0f;
 	PendingAudio* System = &gPendingSystemAudio;
@@ -1182,7 +1217,21 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 				Frames = min(Frames, FramesToMic);
 			}
 
-			BOOL Accepted = SubmitMixedAudioSamples(System->Samples, Frames, System->Time, System->SampleRate);
+			// When both streams are configured, keep the same headroom on a
+			// fragment that carries only the system stream. Otherwise the
+			// level jumps 6 dB whenever the microphone falls behind.
+			BOOL Accepted;
+			if (MixScale != 1.0f && EnsureAudioMixBuffer(Frames * System->BytesPerFrame))
+			{
+				MixAudioFrames(gAudioMixBuffer, System->Samples, NULL, Frames,
+					System->Capture->Format->nChannels, System->Capture->Format->wBitsPerSample,
+					MicGain, MixScale);
+				Accepted = SubmitMixedAudioSamples(gAudioMixBuffer, Frames, System->Time, System->SampleRate);
+			}
+			else
+			{
+				Accepted = SubmitMixedAudioSamples(System->Samples, Frames, System->Time, System->SampleRate);
+			}
 			if (!Accepted)
 			{
 				break;
@@ -1208,7 +1257,7 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 			UINT32 MixSize = Frames * Mic->BytesPerFrame;
 			if (EnsureAudioMixBuffer(MixSize))
 			{
-				MixAudioFrames(gAudioMixBuffer, NULL, Mic->Samples, Frames, Mic->Capture->Format->nChannels, Mic->Capture->Format->wBitsPerSample, MicGain);
+				MixAudioFrames(gAudioMixBuffer, NULL, Mic->Samples, Frames, Mic->Capture->Format->nChannels, Mic->Capture->Format->wBitsPerSample, MicGain, MixScale);
 				BOOL Accepted = SubmitMixedAudioSamples(gAudioMixBuffer, Frames, Mic->Time, Mic->SampleRate);
 				if (!Accepted)
 				{
@@ -1225,7 +1274,7 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 		UINT32 MixSize = Frames * System->BytesPerFrame;
 		if (EnsureAudioMixBuffer(MixSize))
 		{
-			MixAudioFrames(gAudioMixBuffer, System->Samples, Mic->Samples, Frames, System->Capture->Format->nChannels, System->Capture->Format->wBitsPerSample, MicGain);
+			MixAudioFrames(gAudioMixBuffer, System->Samples, Mic->Samples, Frames, System->Capture->Format->nChannels, System->Capture->Format->wBitsPerSample, MicGain, MixScale);
 			BOOL Accepted = SubmitMixedAudioSamples(gAudioMixBuffer, Frames, System->Time, System->SampleRate);
 			if (!Accepted)
 			{
@@ -1592,6 +1641,8 @@ static void WriteCaptureDiagnosticsSidecar(void)
 		L"mic_backpressure_events=%llu\r\n"
 		L"encoder_audio_dropped=%llu\r\n"
 		L"encoder_mic_dropped=%llu\r\n"
+		L"audio_clock_jump_count=%llu\r\n"
+		L"audio_clock_jump_total_ms=%llu\r\n"
 		L"audio_overflow_count=%llu\r\n"
 		L"audio_near_overflow_count=%llu\r\n"
 		L"audio_max_buffered_bytes=%u\r\n"
@@ -1612,6 +1663,8 @@ static void WriteCaptureDiagnosticsSidecar(void)
 		(unsigned long long)EncDiag.MicBackpressure,
 		(unsigned long long)EncDiag.AudioDropped,
 		(unsigned long long)EncDiag.MicDropped,
+		(unsigned long long)gAudioClockJumpCount,
+		(unsigned long long)gAudioClockJumpTotalMs,
 		(unsigned long long)SysDiag.OverflowCount,
 		(unsigned long long)SysDiag.NearOverflowCount,
 		SysDiag.MaxBufferedBytes,
@@ -1902,6 +1955,8 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	gRecordingPausedTime = 0;
 	gAudioOutputTime = 0;
 	gAudioOutputRemainder = 0;
+	gAudioClockJumpCount = 0;
+	gAudioClockJumpTotalMs = 0;
 	ZeroMemory(&gPendingSystemAudio, sizeof(gPendingSystemAudio));
 	ZeroMemory(&gPendingMicAudio, sizeof(gPendingMicAudio));
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS

@@ -27,11 +27,11 @@ typedef struct
 	uint32_t BufferSize;
 	_Atomic(uint32_t) BufferRead;
 	_Atomic(uint32_t) BufferWrite;
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	// Always maintained, not only in diagnostics builds: a release build must
+	// be able to account for dropped audio (B9).
 	_Atomic(uint64_t) OverflowCount;
 	_Atomic(uint64_t) NearOverflowCount;
 	_Atomic(uint32_t) MaxBufferedBytes;
-#endif
 }
 AudioCapture;
 
@@ -186,7 +186,6 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 		while (SUCCEEDED(IAudioCaptureClient_GetBuffer(CaptureClient, &Buffer, &Frames, &Flags, &Position, &Timestamp)) && Frames != 0)
 		{
 			uint32_t BufferedBytes = BufferWrite - atomic_load_explicit(&Capture->BufferRead, memory_order_relaxed);
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 			if (BufferedBytes >= BufferSize - BufferSize / 8)
 			{
 				atomic_fetch_add_explicit(&Capture->NearOverflowCount, 1, memory_order_relaxed);
@@ -196,7 +195,6 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 				!atomic_compare_exchange_weak_explicit(&Capture->MaxBufferedBytes, &PrevMax, BufferedBytes, memory_order_relaxed, memory_order_relaxed))
 			{
 			}
-#endif
 			uint32_t BufferAvailable = BufferSize - BufferedBytes;
 
 			uint32_t WriteSize = sizeof(Frames) + sizeof(Position) + sizeof(Timestamp) + Frames * BytesPerFrame;
@@ -220,9 +218,7 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 			}
 			else
 			{
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 				atomic_fetch_add_explicit(&Capture->OverflowCount, 1, memory_order_relaxed);
-#endif
 			}
 
 			HR(IAudioCaptureClient_ReleaseBuffer(CaptureClient, Frames));
@@ -428,11 +424,9 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 		Capture->BufferSize = BufferSize;
 		atomic_init(&Capture->BufferRead, 0);
 		atomic_init(&Capture->BufferWrite, 0);
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		atomic_init(&Capture->OverflowCount, 0);
 		atomic_init(&Capture->NearOverflowCount, 0);
 		atomic_init(&Capture->MaxBufferedBytes, 0);
-#endif
 
 		Capture->Stop = false;
 
@@ -577,11 +571,9 @@ bool AudioCapture_StartMicrophone(AudioCapture* Capture, LPCWSTR DeviceId, const
 		Capture->BufferSize = BufferSize;
 		atomic_init(&Capture->BufferRead, 0);
 		atomic_init(&Capture->BufferWrite, 0);
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		atomic_init(&Capture->OverflowCount, 0);
 		atomic_init(&Capture->NearOverflowCount, 0);
 		atomic_init(&Capture->MaxBufferedBytes, 0);
-#endif
 
 		Capture->Stop = false;
 

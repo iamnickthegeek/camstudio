@@ -154,11 +154,13 @@ typedef struct
 	_Atomic(uint64_t) DiagVideoSampleWaitFailures;
 	_Atomic(uint64_t) DiagVideoDuplicateFrames;
 	_Atomic(uint64_t) DiagVideoStreamTicks;
+#endif
+	// Audio counters stay in release builds as well: silent audio drops must be
+	// reportable even when capture diagnostics are compiled out (B9/N6).
 	_Atomic(uint64_t) DiagAudioBackpressure;
 	_Atomic(uint64_t) DiagMicBackpressure;
 	_Atomic(uint64_t) DiagAudioDropped;
 	_Atomic(uint64_t) DiagMicDropped;
-#endif
 }
 Encoder;
 
@@ -640,7 +642,6 @@ static BOOL Encoder__SubmitAudioInput(Encoder* Encoder, IMFTransform* Transform,
 			return TRUE;
 		}
 
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		if (MicStream)
 		{
 			atomic_fetch_add_explicit(&Encoder->DiagMicBackpressure, 1, memory_order_relaxed);
@@ -649,7 +650,6 @@ static BOOL Encoder__SubmitAudioInput(Encoder* Encoder, IMFTransform* Transform,
 		{
 			atomic_fetch_add_explicit(&Encoder->DiagAudioBackpressure, 1, memory_order_relaxed);
 		}
-#endif
 
 		if (MicStream)
 		{
@@ -1306,11 +1306,11 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	atomic_store_explicit(&Encoder->DiagVideoSampleWaitFailures, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagVideoDuplicateFrames, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagVideoStreamTicks, 0, memory_order_relaxed);
+#endif
 	atomic_store_explicit(&Encoder->DiagAudioBackpressure, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagMicBackpressure, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagAudioDropped, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagMicDropped, 0, memory_order_relaxed);
-#endif
 	Encoder->Writer = Writer;
 	Writer = NULL;
 	Resampler = NULL;
@@ -1750,9 +1750,7 @@ static BOOL Encoder__WriteAudioSamples(Encoder* Encoder, LPCVOID Samples, DWORD 
 	if (!Encoder__SubmitAudioInput(Encoder, Encoder->Resampler, AudioSample, FALSE))
 	{
 		HR(IMFSample_RemoveAllBuffers(AudioSample));
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		atomic_fetch_add_explicit(&Encoder->DiagAudioDropped, 1, memory_order_relaxed);
-#endif
 		return FALSE;
 	}
 
@@ -1791,9 +1789,7 @@ static BOOL Encoder__WriteMicSamples(Encoder* Encoder, LPCVOID Samples, DWORD Fr
 	if (!Encoder__SubmitAudioInput(Encoder, Encoder->MicResampler, MicSample, TRUE))
 	{
 		HR(IMFSample_RemoveAllBuffers(MicSample));
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		atomic_fetch_add_explicit(&Encoder->DiagMicDropped, 1, memory_order_relaxed);
-#endif
 		return FALSE;
 	}
 
