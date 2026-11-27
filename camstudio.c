@@ -1504,6 +1504,24 @@ static void AppendTraceFile(LPCWSTR Path, LPCWSTR Stage)
 		return;
 	}
 
+	// Cap a trace at 4 MB and keep one backup, so an opt-in run trace cannot
+	// grow forever between cleanups.
+	WIN32_FILE_ATTRIBUTE_DATA Attributes;
+	if (GetFileAttributesExW(Path, GetFileExInfoStandard, &Attributes))
+	{
+		UINT64 Size = ((UINT64)Attributes.nFileSizeHigh << 32) | Attributes.nFileSizeLow;
+		if (Size > 4ULL * 1024 * 1024)
+		{
+			WCHAR OldPath[MAX_PATH];
+			if (lstrlenW(Path) + 4 < _countof(OldPath))
+			{
+				StrCpyW(OldPath, Path);
+				StrCatW(OldPath, L".old");
+				MoveFileExW(Path, OldPath, MOVEFILE_REPLACE_EXISTING);
+			}
+		}
+	}
+
 	HANDLE File = CreateFileW(Path, GENERIC_WRITE,
 		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
 		NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, NULL);
@@ -1533,6 +1551,12 @@ static void AppendTraceFile(LPCWSTR Path, LPCWSTR Stage)
 
 static void AppendStopTrace(LPCWSTR Stage)
 {
+	// Diagnostics are opt-in. Counters still run; nothing is written to disk
+	// unless the user asked for troubleshooting logs (B12).
+	if (!gConfig.WriteDiagnostics)
+	{
+		return;
+	}
 	WCHAR Path[MAX_PATH];
 	if (GetRunTracePath(Path, _countof(Path)))
 	{
@@ -1594,6 +1618,10 @@ UINT CamStudio_ShowMessage(LPCWSTR Text, LPCWSTR Caption, UINT Type)
 
 static void WriteCaptureDiagnosticsSidecar(void)
 {
+	if (!gConfig.WriteDiagnostics)
+	{
+		return;
+	}
 	if (gRecordingPath[0] == 0)
 	{
 		return;

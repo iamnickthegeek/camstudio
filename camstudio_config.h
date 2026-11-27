@@ -48,6 +48,8 @@ typedef struct
 	DWORD LimitLength;
 	DWORD LimitSize;
 	DWORD MinFreeSpaceMB;
+	// diagnostics
+	BOOL WriteDiagnostics;
 	// video
 	BOOL GammaCorrectResize;
 	BOOL ImprovedColorConversion;
@@ -142,6 +144,8 @@ static void Config_ShowDonateDialog(HWND Parent);
 #define ID_FRAGMENTED_MP4          120
 #define ID_LIMIT_LENGTH            130
 #define ID_LIMIT_SIZE              140
+#define ID_WRITE_DIAGNOSTICS       160
+#define ID_DELETE_DIAGNOSTICS      161
 
 #define ID_VIDEO_GAMMA_RESIZE      200
 #define ID_VIDEO_PRESET            205
@@ -192,6 +196,7 @@ static void Config_ShowDonateDialog(HWND Parent);
 #define ROW0H 112
 #define ROW1H 152
 #define ROW2H 70
+#define ROW3H 46
 
 #define PADDING 4             // padding for dialog and group boxes
 #define BUTTON_WIDTH 50       // normal button width
@@ -1219,6 +1224,7 @@ static void Config__SetDialogValues(HWND Window, Config* C)
 	CheckDlgButton(Window, ID_LIMIT_SIZE, C->EnableLimitSize);
 	SetDlgItemInt(Window, ID_LIMIT_LENGTH + 1, C->LimitLength, FALSE);
 	SetDlgItemInt(Window, ID_LIMIT_SIZE + 1, C->LimitSize, FALSE);
+	CheckDlgButton(Window, ID_WRITE_DIAGNOSTICS, C->WriteDiagnostics);
 
 	// video
 	CheckDlgButton(Window, ID_VIDEO_GAMMA_RESIZE, C->GammaCorrectResize);
@@ -1365,6 +1371,120 @@ static LRESULT CALLBACK Config__ShortcutProc(HWND Window, UINT Message, WPARAM W
 	return gConfigShortcut.WindowProc(Window, Message, WParam, LParam);
 }
 
+// Fills Paths with the run trace and its rotation backup; returns how many of
+// the two exist.
+static UINT Config__DiagnosticRunTracePaths(WCHAR Paths[2][MAX_PATH])
+{
+	WCHAR Directory[MAX_PATH];
+	DWORD Length = GetModuleFileNameW(NULL, Directory, _countof(Directory));
+	Paths[0][0] = 0;
+	Paths[1][0] = 0;
+	if (Length == 0 || Length >= _countof(Directory) || !PathRemoveFileSpecW(Directory))
+	{
+		return 0;
+	}
+
+	WCHAR Base[MAX_PATH];
+	StrCpyNW(Base, Directory, _countof(Base));
+	if (!PathAppendW(Base, L"camstudio-runtrace.txt") ||
+		lstrlenW(Base) + 4 >= _countof(Paths[0]))
+	{
+		return 0;
+	}
+	StrCpyNW(Paths[0], Base, _countof(Paths[0]));
+	StrCpyNW(Paths[1], Base, _countof(Paths[1]));
+	StrCatW(Paths[1], L".old");
+
+	return (PathFileExistsW(Paths[0]) ? 1u : 0u) + (PathFileExistsW(Paths[1]) ? 1u : 0u);
+}
+
+// Counts (and optionally deletes) the per-recording diagnostic sidecars the app
+// creates in the output folder. Only names this app produces are touched.
+static UINT Config__DiagnosticSidecars(LPCWSTR Folder, BOOL Delete)
+{
+	if (Folder == NULL || Folder[0] == 0)
+	{
+		return 0;
+	}
+
+	static const LPCWSTR Patterns[] = { L"*.mp4.diag.txt", L"*.mp4.stoptrace.txt" };
+	UINT Count = 0;
+	for (int PatternIndex = 0; PatternIndex < 2; PatternIndex++)
+	{
+		WCHAR Search[MAX_PATH];
+		StrCpyNW(Search, Folder, _countof(Search));
+		if (!PathAppendW(Search, Patterns[PatternIndex]))
+		{
+			continue;
+		}
+
+		WIN32_FIND_DATAW Data;
+		HANDLE Find = FindFirstFileW(Search, &Data);
+		if (Find == INVALID_HANDLE_VALUE)
+		{
+			continue;
+		}
+		do
+		{
+			if (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			{
+				continue;
+			}
+			Count++;
+			if (Delete)
+			{
+				WCHAR File[MAX_PATH];
+				StrCpyNW(File, Folder, _countof(File));
+				if (PathAppendW(File, Data.cFileName))
+				{
+					DeleteFileW(File);
+				}
+			}
+		} while (FindNextFileW(Find, &Data));
+		FindClose(Find);
+	}
+	return Count;
+}
+
+static void Config__DeleteDiagnosticLogs(HWND Window, Config* C)
+{
+	WCHAR Paths[2][MAX_PATH];
+	UINT RunTraceCount = Config__DiagnosticRunTracePaths(Paths);
+	UINT SidecarCount = Config__DiagnosticSidecars(C->OutputFolder, FALSE);
+	UINT Total = RunTraceCount + SidecarCount;
+	WCHAR Text[1024];
+
+	if (Total == 0)
+	{
+		MessageBoxW(Window, L"No diagnostic logs were found.", L"Delete Diagnostic Logs", MB_ICONINFORMATION);
+		return;
+	}
+
+	StrFormat(Text,
+		L"Delete %u diagnostic log file(s)?\n\n"
+		L"This removes camstudio-runtrace.txt next to CamStudio and the .diag.txt / .stoptrace.txt files in:\n\n"
+		L"%ls\n\nThis cannot be undone.",
+		Total, C->OutputFolder);
+	if (MessageBoxW(Window, Text, L"Delete Diagnostic Logs",
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+	{
+		return;
+	}
+
+	UINT Deleted = 0;
+	for (int Index = 0; Index < 2; Index++)
+	{
+		if (PathFileExistsW(Paths[Index]) && DeleteFileW(Paths[Index]))
+		{
+			Deleted++;
+		}
+	}
+	Deleted += Config__DiagnosticSidecars(C->OutputFolder, TRUE);
+
+	StrFormat(Text, L"Deleted %u diagnostic log file(s).", Deleted);
+	MessageBoxW(Window, Text, L"Delete Diagnostic Logs", MB_ICONINFORMATION);
+}
+
 static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
 {
 	if (Message == WM_INITDIALOG)
@@ -1498,6 +1618,7 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			C->EnableLimitSize = IsDlgButtonChecked(Window, ID_LIMIT_SIZE);
 			C->LimitLength = GetDlgItemInt(Window, ID_LIMIT_LENGTH + 1, NULL, FALSE);
 			C->LimitSize = GetDlgItemInt(Window, ID_LIMIT_SIZE + 1, NULL, FALSE);
+			C->WriteDiagnostics = IsDlgButtonChecked(Window, ID_WRITE_DIAGNOSTICS);
 			// video
 			C->GammaCorrectResize = IsDlgButtonChecked(Window, ID_VIDEO_GAMMA_RESIZE);
 			C->ImprovedColorConversion = IsDlgButtonChecked(Window, ID_VIDEO_IMPROVED_CONVERT);
@@ -1562,6 +1683,11 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 
 			Config__Clamp(C);
 			EndDialog(Window, TRUE);
+			return TRUE;
+		}
+		else if (Control == ID_DELETE_DIAGNOSTICS)
+		{
+			Config__DeleteDiagnosticLogs(Window, C);
 			return TRUE;
 		}
 		else if (Control == ID_CANCEL)
@@ -1891,7 +2017,7 @@ static void Config__DoDialogLayout(const Config__DialogLayout* Layout, BYTE* Dat
 	int ButtonRowX = (DialogWidth - TotalButtonsWidth) / 2;
 	int ButtonX = ButtonRowX;
 	int FooterGap = 20;
-	int ButtonY = PADDING + ROW0H + ROW1H + ROW2H + PADDING + FooterGap;
+	int ButtonY = PADDING + ROW0H + ROW1H + ROW2H + ROW3H + PADDING + FooterGap;
 
 	DLGITEMTEMPLATE* OkData = Config__Align(Data, sizeof(DWORD));
 	Data = Config__DoDialogItem(Data, "OK", ID_OK, CONTROL_BUTTON, WS_TABSTOP | BS_DEFPUSHBUTTON, ButtonX, ButtonY, BUTTON_WIDTH, ITEM_HEIGHT);
@@ -1986,6 +2112,13 @@ static void Config__DoDialogLayout(const Config__DialogLayout* Layout, BYTE* Dat
 				ItemCount++;
 			}
 
+			if (Item->Item & ITEM_BUTTON)
+			{
+				int ButtonW = Item->Width ? Item->Width : ItemW;
+				Data = Config__DoDialogItem(Data, Item->Text, ItemId, CONTROL_BUTTON, WS_TABSTOP | BS_PUSHBUTTON, ItemX, Y, ButtonW, ITEM_HEIGHT);
+				ItemCount++;
+			}
+
 			if (Item->Item & ITEM_FOLDER)
 			{
 				Data = Config__DoDialogItem(Data, "", ItemId, CONTROL_EDIT, WS_TABSTOP | WS_BORDER, X, Y, W - BUTTON_SMALL_WIDTH - PADDING + 2, ITEM_HEIGHT);
@@ -2011,7 +2144,7 @@ static void Config__DoDialogLayout(const Config__DialogLayout* Layout, BYTE* Dat
 		.style = DS_SETFONT | DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU,
 		.cdit = ItemCount,
 		.cx = PADDING + COL10W + PADDING + COL11W + PADDING,
-		.cy = PADDING + ROW0H + PADDING + ROW1H + PADDING + ROW2H + ITEM_HEIGHT + FooterGap,
+		.cy = PADDING + ROW0H + PADDING + ROW1H + PADDING + ROW2H + PADDING + ROW3H + ITEM_HEIGHT + FooterGap,
 	};
 
 	Assert(Data <= End);
@@ -2099,6 +2232,8 @@ void Config_Defaults(Config* C)
 		.LimitLength = 60,
 		.LimitSize = 25,
 		.MinFreeSpaceMB = 512,
+		// diagnostics
+		.WriteDiagnostics = FALSE,
 		// video
 		.GammaCorrectResize = FALSE,
 		.ImprovedColorConversion = FALSE,
@@ -2295,6 +2430,8 @@ void Config_Load(Config* C, LPCWSTR FileName)
 	Config__GetInt(FileName, L"LimitLength", &C->LimitLength, NULL);
 	Config__GetInt(FileName, L"LimitSize", &C->LimitSize, NULL);
 	Config__GetInt(FileName, L"MinFreeSpaceMB", &C->MinFreeSpaceMB, NULL);
+	// diagnostics
+	Config__GetBool(FileName, L"WriteDiagnostics", &C->WriteDiagnostics);
 	// video
 	Config__GetBool(FileName, L"GammaCorrectResize", &C->GammaCorrectResize);
 	Config__GetBool(FileName, L"ImprovedColorConversion", &C->ImprovedColorConversion);
@@ -2372,6 +2509,8 @@ void Config_Save(Config* C, LPCWSTR FileName)
 	Config__WriteInt(FileName, L"LimitLength", C->LimitLength);
 	Config__WriteInt(FileName, L"LimitSize", C->LimitSize);
 	Config__WriteInt(FileName, L"MinFreeSpaceMB", C->MinFreeSpaceMB);
+	// diagnostics
+	WritePrivateProfileStringW(INI_SECTION, L"WriteDiagnostics", C->WriteDiagnostics ? L"1" : L"0", FileName);
 	// video
 	WritePrivateProfileStringW(INI_SECTION, L"GammaCorrectResize", C->GammaCorrectResize ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"ImprovedColorConversion", C->ImprovedColorConversion ? L"1" : L"0", FileName);
@@ -2491,6 +2630,16 @@ BOOL Config_ShowDialog(Config* C)
 					{ "Capture Window",  ID_SHORTCUT_WINDOW,  ITEM_HOTKEY, 64 },
 					{ "Capture Region",  ID_SHORTCUT_REGION,  ITEM_HOTKEY, 64 },
 					{ "Pause / Resume",  ID_SHORTCUT_PAUSE,   ITEM_HOTKEY, 64 },
+					{ NULL },
+				},
+			},
+			{
+				.Caption = "&Diagnostics",
+				.Rect = { 0, ROW0H + ROW1H + ROW2H, COL00W + PADDING + COL01W, ROW3H },
+				.Items = (Config__DialogItem[])
+				{
+					{ "Write &diagnostic logs (troubleshooting)", ID_WRITE_DIAGNOSTICS, ITEM_CHECKBOX },
+					{ "Delete diagnostic logs", ID_DELETE_DIAGNOSTICS, ITEM_BUTTON, 110 },
 					{ NULL },
 				},
 			},
