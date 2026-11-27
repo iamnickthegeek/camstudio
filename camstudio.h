@@ -48,6 +48,11 @@ static inline float fminf(float a, float b) { return (a < b) ? a : b; }
 static void AppendStopTrace(LPCWSTR Stage);
 #endif
 
+// One place for user-facing warnings and errors. A CLI one-shot has no user to
+// click OK, so there the text goes to the console (when one is attached) and to
+// the run trace instead of opening a modal dialog.
+UINT CamStudio_ShowMessage(LPCWSTR Text, LPCWSTR Caption, UINT Type);
+
 #if defined(CAMSTUDIO_GIT_INFO)
 #	define CAMSTUDIO_CONFIG_TITLE "CamStudio " CAMSTUDIO_VERSION ", " __DATE__ " [" CAMSTUDIO_GIT_INFO "]"
 #else

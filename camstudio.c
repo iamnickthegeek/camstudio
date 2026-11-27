@@ -157,6 +157,14 @@ static BOOL gCliMicEnabled;
 static BOOL gCliMinimize;
 static WCHAR gCliOutputPath[MAX_PATH];
 static int gExitCode;
+
+// CLI one-shot exit codes. 0 means the file was saved normally; 1 is a bad
+// command line, 2 means recording could not start, and 3 means the recording
+// ended with a problem (early stop, failed rename/finalize, nothing captured).
+#define CLI_EXIT_BAD_ARGUMENTS        1
+#define CLI_EXIT_CANNOT_START         2
+#define CLI_EXIT_RECORDING_PROBLEM    3
+
 static volatile LONG gRecordingEncoderStalled;
 static BOOL gStopUnsafeToJoinWorkers;
 static WCHAR gHotkeyRegisterErrors[256];
@@ -1449,6 +1457,49 @@ static void DeleteStopTrace(void)
 	// Keep stop traces on disk while this investigation is active.
 }
 
+// Mark a CLI one-shot as having ended with a problem, so scripts can tell it
+// apart from a normal save without opening the file. The first mark wins.
+static void NoteRecordingProblem(void)
+{
+	if (gCliOneShot && gExitCode == 0)
+	{
+		gExitCode = CLI_EXIT_RECORDING_PROBLEM;
+	}
+}
+
+UINT CamStudio_ShowMessage(LPCWSTR Text, LPCWSTR Caption, UINT Type)
+{
+	if (!gCliOneShot)
+	{
+		return MessageBoxW(NULL, Text, Caption, Type);
+	}
+
+	// A one-shot has nobody to dismiss a dialog, so printing the message and
+	// returning is the difference between "automation always exits" and "the
+	// script waits forever". CONOUT$ only exists when a console is attached
+	// (see WinMain); when it is not, the trace line is the record.
+	HANDLE Console = CreateFileW(L"CONOUT$", GENERIC_WRITE,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, 0, NULL);
+	if (Console != INVALID_HANDLE_VALUE)
+	{
+		WCHAR Line[2048];
+		DWORD Written = 0;
+		StrFormat(Line, L"%ls: %ls", Caption, Text);
+		WriteConsoleW(Console, Line, (DWORD)lstrlenW(Line), &Written, NULL);
+		WriteConsoleW(Console, L"\r\n", 2, &Written, NULL);
+		CloseHandle(Console);
+	}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Line[256];
+		StrFormat(Line, L"cli.message caption=%ls", Caption);
+		AppendStopTrace(Line);
+	}
+#endif
+	return IDOK;
+}
+
 static void WriteCaptureDiagnosticsSidecar(void)
 {
 	if (gRecordingPath[0] == 0)
@@ -1610,7 +1661,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		StrFormat(Text,
 			L"Output folder is not writable.\n\nFolder: %ls\nError: %u (%ls)\n\nIf this is a OneDrive or protected folder, choose a local folder (for example C:\\Users\\<you>\\Videos\\CamStudio) or allow CamStudio through Windows Controlled Folder Access.",
 			OutputDirectory, OutputWriteError, Reason);
-		MessageBoxW(NULL, Text, L"Cannot Start Recording", MB_ICONWARNING);
+		CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -1633,7 +1684,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		StrFormat(Text,
 			L"Not enough free disk space to start recording.\n\nRequired free space: %u MB\n\nFree some space or choose another output folder.",
 			gConfig.MinFreeSpaceMB);
-		MessageBoxW(NULL, Text, L"Cannot Start Recording", MB_ICONWARNING);
+		CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -2021,6 +2072,7 @@ static void StopRecording(void)
 
 		if (EncoderTimedOut)
 		{
+			NoteRecordingProblem();
 			if (!gCliOneShot)
 			{
 				WCHAR Text[1024];
@@ -2054,7 +2106,8 @@ static void StopRecording(void)
 			// Remove it rather than presenting an empty file as a normal save.
 			DeleteFileW(Renamed ? gRecordingPath : gRecordingTempPath);
 			gRecordingPath[0] = 0;
-			MessageBoxW(NULL,
+			NoteRecordingProblem();
+			CamStudio_ShowMessage(
 				L"Nothing was recorded.\n\nThe recording was too short to capture a picture, so no file was saved.",
 				L"Nothing Recorded", MB_ICONINFORMATION);
 		}
@@ -2062,6 +2115,7 @@ static void StopRecording(void)
 		{
 			if (InterlockedCompareExchange(&gRecordingEncoderStalled, 0, 0) != 0)
 			{
+				NoteRecordingProblem();
 				if (!gCliOneShot)
 				{
 					WCHAR Text[1024];
@@ -2075,6 +2129,7 @@ static void StopRecording(void)
 			}
 			else if (WriteFailed)
 			{
+				NoteRecordingProblem();
 				WCHAR Text[1024];
 				StrFormat(Text,
 					L"The recording stopped early because the file could not be written. "
@@ -2087,6 +2142,7 @@ static void StopRecording(void)
 		}
 		else if (WriteFailed)
 		{
+			NoteRecordingProblem();
 			WCHAR Text[1024];
 			StrFormat(Text,
 				L"The recording was stopped because the file could not be written. "
@@ -2098,11 +2154,12 @@ static void StopRecording(void)
 					: (OutputUsesFragmentedContainer()
 						? L"It plays up to the point where it stopped."
 						: L"The file is unfinished and will not play until it is repaired."));
-			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
+			CamStudio_ShowMessage(Text, L"Recording Not Saved", MB_ICONERROR);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
 		else if (!Finalized)
 		{
+			NoteRecordingProblem();
 			WCHAR Text[1024];
 			StrFormat(Text,
 				L"The recording could not be finished, so the unfinished file has been kept:\n\n%ls\n\n"
@@ -2111,17 +2168,18 @@ static void StopRecording(void)
 				OutputUsesFragmentedContainer()
 					? L"It plays up to the point where it stopped."
 					: L"The file will not play until it is repaired.");
-			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
+			CamStudio_ShowMessage(Text, L"Recording Not Saved", MB_ICONERROR);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
 		else
 		{
+			NoteRecordingProblem();
 			WCHAR Text[1024];
 			StrFormat(Text,
 				L"The recording was saved but could not be given its final name. It remains here:\n\n%ls\n\n"
 				L"You can rename this file yourself; it is a complete recording.",
 				gRecordingTempPath);
-			MessageBoxW(NULL, Text, L"Recording Saved With a Temporary Name", MB_ICONWARNING);
+			CamStudio_ShowMessage(Text, L"Recording Saved With a Temporary Name", MB_ICONWARNING);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
 		gRecordingTempPath[0] = 0;
@@ -2622,7 +2680,7 @@ static void ShowHotkeyConflictMessage(void)
 	{
 		StrCpyW(Text, L"Cannot register CamStudio keyboard shortcuts.\nPlease adjust the settings.");
 	}
-	MessageBoxW(NULL, Text, CAMSTUDIO_TITLE, MB_ICONEXCLAMATION);
+	CamStudio_ShowMessage(Text, CAMSTUDIO_TITLE, MB_ICONEXCLAMATION);
 }
 
 static BOOL RegisterConfiguredHotkey(int HotkeyId, DWORD Shortcut, LPCWSTR Name)
@@ -4113,8 +4171,8 @@ void WinMainCRTStartup()
 
 	if (!ScreenCapture_IsSupported())
 	{
-		MessageBoxW(NULL, L"Windows 10 Version 1903, May 2019 Update (19H1) or newer is required!", CAMSTUDIO_TITLE, MB_ICONEXCLAMATION);
-		ExitProcess(0);
+		CamStudio_ShowMessage(L"Windows 10 Version 1903, May 2019 Update (19H1) or newer is required!", CAMSTUDIO_TITLE, MB_ICONEXCLAMATION);
+		ExitProcess(gCliOneShot ? CLI_EXIT_BAD_ARGUMENTS : 0);
 	}
 
 	GetModuleFileNameW(NULL, gConfigPath, _countof(gConfigPath));
@@ -4142,6 +4200,9 @@ void WinMainCRTStartup()
 	}
 	if (gCliOneShot)
 	{
+		// Give a one-shot a console to print user-facing errors to when the
+		// caller started it from a prompt. Harmless when there is no console.
+		AttachConsole(ATTACH_PARENT_PROCESS);
 		gConfig.StartDelaySec = 0;
 		gConfig.OpenFolder = FALSE;
 		if (gCliSystemAudioOverride)
@@ -4199,7 +4260,7 @@ void WinMainCRTStartup()
 		}
 		DeleteCriticalSection(&gAudioEncodeLock);
 		DeleteCriticalSection(&gVideoEncodeLock);
-		MessageBoxW(NULL, L"Cannot initialize background worker threads!", CAMSTUDIO_TITLE, MB_ICONERROR);
+		CamStudio_ShowMessage(L"Cannot initialize background worker threads!", CAMSTUDIO_TITLE, MB_ICONERROR);
 		ExitProcess(1);
 	}
 
@@ -4260,7 +4321,7 @@ void WinMainCRTStartup()
 		ExecuteCaptureHotkey(gCliCaptureMode);
 		if (!gRecording && gRectContext == NULL)
 		{
-			gExitCode = 2;
+			gExitCode = CLI_EXIT_CANNOT_START;
 			PostMessageW(gWindow, WM_CLOSE, 0, 0);
 		}
 	}

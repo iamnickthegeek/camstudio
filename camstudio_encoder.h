@@ -883,7 +883,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 		if (!Ok)
 		{
-			MessageBoxW(NULL, L"Cannot find video encoder!", CAMSTUDIO_TITLE, MB_ICONERROR);
+			CamStudio_ShowMessage(L"Cannot find video encoder!", CAMSTUDIO_TITLE, MB_ICONERROR);
 			goto bail;
 		}
 	}
@@ -921,7 +921,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 		{
 			WCHAR Msg[512];
 			StrFormat(Msg, L"Cannot create output mp4 file!\n\nError: 0x%08X\nPath: %ls", hr, FileName);
-			MessageBoxW(NULL, Msg, CAMSTUDIO_TITLE, MB_ICONERROR);
+			CamStudio_ShowMessage(Msg, CAMSTUDIO_TITLE, MB_ICONERROR);
 			goto bail;
 		}
 	}
@@ -949,7 +949,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 		if (FAILED(hr))
 		{
-			MessageBoxW(NULL, L"Cannot configure video encoder!", CAMSTUDIO_TITLE, MB_ICONERROR);
+			CamStudio_ShowMessage(L"Cannot configure video encoder!", CAMSTUDIO_TITLE, MB_ICONERROR);
 			goto bail;
 		}
 	}
@@ -969,7 +969,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 		if (FAILED(hr))
 		{
-			MessageBoxW(NULL, L"Cannot configure video encoder input!", CAMSTUDIO_TITLE, MB_ICONERROR);
+			CamStudio_ShowMessage(L"Cannot configure video encoder input!", CAMSTUDIO_TITLE, MB_ICONERROR);
 			goto bail;
 		}
 	}
@@ -1057,7 +1057,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 			if (FAILED(hr))
 			{
-				MessageBoxW(NULL, L"Cannot configure audio encoder output!", CAMSTUDIO_TITLE, MB_ICONERROR);
+				CamStudio_ShowMessage(L"Cannot configure audio encoder output!", CAMSTUDIO_TITLE, MB_ICONERROR);
 				goto bail;
 			}
 		}
@@ -1077,7 +1077,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 			if (FAILED(hr))
 			{
-				MessageBoxW(NULL, L"Cannot configure audio encoder input!", CAMSTUDIO_TITLE, MB_ICONERROR);
+				CamStudio_ShowMessage(L"Cannot configure audio encoder input!", CAMSTUDIO_TITLE, MB_ICONERROR);
 				goto bail;
 			}
 		}
@@ -1139,7 +1139,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 			if (FAILED(hr))
 			{
-				MessageBoxW(NULL, L"Cannot configure microphone encoder output!", CAMSTUDIO_TITLE, MB_ICONERROR);
+				CamStudio_ShowMessage(L"Cannot configure microphone encoder output!", CAMSTUDIO_TITLE, MB_ICONERROR);
 				goto bail;
 			}
 		}
@@ -1159,7 +1159,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 			if (FAILED(hr))
 			{
-				MessageBoxW(NULL, L"Cannot configure microphone encoder input!", CAMSTUDIO_TITLE, MB_ICONERROR);
+				CamStudio_ShowMessage(L"Cannot configure microphone encoder input!", CAMSTUDIO_TITLE, MB_ICONERROR);
 				goto bail;
 			}
 		}
@@ -1171,7 +1171,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	hr = IMFSinkWriter_BeginWriting(Writer);
 	if (FAILED(hr))
 	{
-		MessageBoxW(NULL, L"Cannot start writing to mp4 file!", CAMSTUDIO_TITLE, MB_ICONERROR);
+		CamStudio_ShowMessage(L"Cannot start writing to mp4 file!", CAMSTUDIO_TITLE, MB_ICONERROR);
 		goto bail;
 	}
 
