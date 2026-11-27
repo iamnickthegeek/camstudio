@@ -88,6 +88,7 @@ Config;
 
 static void Config_Defaults(Config* C);
 static void Config_Load(Config* C, LPCWSTR FileName);
+static void Config__Clamp(Config* C);
 static void Config_Save(Config* C, LPCWSTR FileName);
 static BOOL Config_ShowDialog(Config* C);
 static void Config_ShowDonateDialog(HWND Parent);
@@ -1032,10 +1033,24 @@ static void Config__SelectVideoProfile(HWND Window, DWORD Codec, DWORD Profile)
 	ComboBox_SetCurSel(Control, Count - 1);
 }
 
+// CB_GETCURSEL returns -1 when nothing is selected (empty list or a selection
+// reset). Never use that value as an index; keep a sensible fallback instead.
+static LRESULT Config__GetComboIndex(HWND Window, int Control, LRESULT Fallback)
+{
+	LRESULT Index = SendDlgItemMessageW(Window, Control, CB_GETCURSEL, 0, 0);
+	return Index < 0 ? Fallback : Index;
+}
+
 static DWORD Config__GetSelectedVideoProfile(HWND Window)
 {
 	HWND Control = GetDlgItem(Window, ID_VIDEO_PROFILE);
-	return (DWORD)ComboBox_GetItemData(Control, ComboBox_GetCurSel(Control));
+	int Selected = ComboBox_GetCurSel(Control);
+	if (Selected < 0)
+	{
+		// An empty or unselected combo must not index item data with -1.
+		Selected = 0;
+	}
+	return (DWORD)ComboBox_GetItemData(Control, Selected);
 }
 
 static void Config__UpdateAudioBitrate(HWND Window, DWORD Codec, DWORD AudioBitrate)
@@ -1470,7 +1485,8 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			C->ShowRecordingBorder = IsDlgButtonChecked(Window, ID_SHOW_RECORDING_BORDER);
 			C->KeepRoundedWindowCorners = IsDlgButtonChecked(Window, ID_ROUNDED_CORNERS);
 			C->HardwareEncoder = IsDlgButtonChecked(Window, ID_GPU_ENCODER);
-			C->HardwarePreferIntegrated = (DWORD)SendDlgItemMessageW(Window, ID_GPU_ENCODER + 1, CB_GETCURSEL, 0, 0) == 0;
+			C->HardwarePreferIntegrated = Config__GetComboIndex(Window, ID_GPU_ENCODER + 1,
+				C->HardwarePreferIntegrated ? 0 : 1) == 0;
 			C->StartDelaySec = min(5, GetDlgItemInt(Window, ID_START_DELAY_SEC, NULL, FALSE));
 			C->ShowStartCountdownOverlay = IsDlgButtonChecked(Window, ID_START_DELAY_OVERLAY);
 
@@ -1485,13 +1501,13 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			// video
 			C->GammaCorrectResize = IsDlgButtonChecked(Window, ID_VIDEO_GAMMA_RESIZE);
 			C->ImprovedColorConversion = IsDlgButtonChecked(Window, ID_VIDEO_IMPROVED_CONVERT);
-			C->VideoCodec = (DWORD)SendDlgItemMessageW(Window, ID_VIDEO_CODEC, CB_GETCURSEL, 0, 0);
+			C->VideoCodec = (DWORD)Config__GetComboIndex(Window, ID_VIDEO_CODEC, C->VideoCodec);
 			C->VideoProfile = Config__GetSelectedVideoProfile(Window);
 			C->VideoMaxWidth = GetDlgItemInt(Window, ID_VIDEO_MAX_WIDTH, NULL, FALSE);
 			C->VideoMaxHeight = GetDlgItemInt(Window, ID_VIDEO_MAX_HEIGHT, NULL, FALSE);
 			C->VideoMaxFramerate = GetDlgItemInt(Window, ID_VIDEO_MAX_FRAMERATE, NULL, FALSE);
 			C->VideoBitrate = GetDlgItemInt(Window, ID_VIDEO_BITRATE, NULL, FALSE);
-			C->LastPreset = (DWORD)SendDlgItemMessageW(Window, ID_VIDEO_PRESET, CB_GETCURSEL, 0, 0);
+			C->LastPreset = (DWORD)Config__GetComboIndex(Window, ID_VIDEO_PRESET, C->LastPreset);
 			if (C->LastPreset > CONFIG_PRESET_QUALITY)
 			{
 				C->LastPreset = CONFIG_PRESET_BALANCED;
@@ -1499,12 +1515,21 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			// audio
 			C->CaptureAudio = IsDlgButtonChecked(Window, ID_AUDIO_CAPTURE);
 			C->ApplicationLocalAudio = IsDlgButtonChecked(Window, ID_AUDIO_APPLICATION_LOCAL);
-			C->AudioCodec = (DWORD)SendDlgItemMessageW(Window, ID_AUDIO_CODEC, CB_GETCURSEL, 0, 0);
-			C->AudioChannels = (DWORD)SendDlgItemMessageW(Window, ID_AUDIO_CHANNELS, CB_GETCURSEL, 0, 0) + 1;
-			C->AudioSamplerate = gAudioSamplerates[SendDlgItemMessageW(Window, ID_AUDIO_SAMPLERATE, CB_GETCURSEL, 0, 0)];
+			C->AudioCodec = (DWORD)Config__GetComboIndex(Window, ID_AUDIO_CODEC, C->AudioCodec);
+			C->AudioChannels = (DWORD)Config__GetComboIndex(Window, ID_AUDIO_CHANNELS,
+				(LRESULT)C->AudioChannels - 1) + 1;
+			LRESULT SamplerateIndex = Config__GetComboIndex(Window, ID_AUDIO_SAMPLERATE, -1);
+			if (SamplerateIndex >= 0)
+			{
+				C->AudioSamplerate = gAudioSamplerates[SamplerateIndex];
+			}
 			if (C->AudioCodec == CONFIG_AUDIO_AAC)
 			{
-				C->AudioBitrate = gAudioBitrates[SendDlgItemMessageW(Window, ID_AUDIO_BITRATE, CB_GETCURSEL, 0, 0)];
+				LRESULT BitrateIndex = Config__GetComboIndex(Window, ID_AUDIO_BITRATE, -1);
+				if (BitrateIndex >= 0)
+				{
+					C->AudioBitrate = gAudioBitrates[BitrateIndex];
+				}
 			}
 			// microphone
 			C->CaptureMicrophone = IsDlgButtonChecked(Window, ID_AUDIO_CAPTURE_MICROPHONE);
@@ -1535,6 +1560,7 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			C->ShortcutRegion = GetWindowLongW(GetDlgItem(Window, ID_SHORTCUT_REGION), GWLP_USERDATA);
 			C->ShortcutPause = GetWindowLongW(GetDlgItem(Window, ID_SHORTCUT_PAUSE), GWLP_USERDATA);
 
+			Config__Clamp(C);
 			EndDialog(Window, TRUE);
 			return TRUE;
 		}
@@ -2181,6 +2207,36 @@ static void Config__GetStr(LPCWSTR FileName, LPCWSTR Key, DWORD* Value, const LP
 	}
 }
 
+static void Config__Clamp(Config* C)
+{
+	// Values from a hand-edited INI or the number fields must never reach the
+	// scaler, the governor or the audio configuration out of range (B15).
+	if (C->VideoMaxFramerate < 1) C->VideoMaxFramerate = 1;
+	if (C->VideoMaxFramerate > 240) C->VideoMaxFramerate = 240;
+	if (C->VideoMaxWidth > 16384) C->VideoMaxWidth = 16384;
+	if (C->VideoMaxHeight > 16384) C->VideoMaxHeight = 16384;
+	if (C->AudioChannels < 1) C->AudioChannels = 1;
+	if (C->AudioChannels > 2) C->AudioChannels = 2;
+	if (C->AudioSamplerate != 44100 && C->AudioSamplerate != 48000) C->AudioSamplerate = 48000;
+	if (C->VideoCodec > CONFIG_VIDEO_AV1) C->VideoCodec = CONFIG_VIDEO_H264;
+	// A limit of zero cannot limit anything; it used to stop on the first frame.
+	if (C->LimitLength == 0) C->EnableLimitLength = FALSE;
+	if (C->LimitSize == 0) C->EnableLimitSize = FALSE;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		// Record the values the rest of the app will actually use, so an
+		// out-of-range INI leaves a trace of what was clamped.
+		WCHAR Text[160];
+		StrFormat(Text, L"config.values fps=%u size=%ux%u samplerate=%u channels=%u limits=%u/%u",
+			C->VideoMaxFramerate, C->VideoMaxWidth, C->VideoMaxHeight,
+			C->AudioSamplerate, C->AudioChannels,
+			C->EnableLimitLength ? C->LimitLength : 0,
+			C->EnableLimitSize ? C->LimitSize : 0);
+		AppendStopTrace(Text);
+	}
+#endif
+}
+
 static void Config__ValidateVideoProfile(Config* C)
 {
 	const int* Profiles = gValidVideoProfiles[C->VideoCodec];
@@ -2275,6 +2331,7 @@ void Config_Load(Config* C, LPCWSTR FileName)
 	C->StartDelaySec = min(5, C->StartDelaySec);
 	C->LastPreset = min(C->LastPreset, CONFIG_PRESET_QUALITY);
 
+	Config__Clamp(C);
 	Config__ValidateVideoProfile(C);
 }
 

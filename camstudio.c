@@ -3146,7 +3146,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 
 					// Frame callbacks can stall for long periods (e.g. overlay/protected video);
 					// keep timed recording limits enforced by wall-clock time as a fallback.
-					if (gConfig.EnableLimitLength && gRecordingStartTime != 0)
+					if (gConfig.EnableLimitLength && gConfig.LimitLength > 0 && gRecordingStartTime != 0)
 					{
 						UINT64 LengthLimit = (UINT64)gConfig.LimitLength * gTickFreq.QuadPart;
 						if (RecordingTime >= gRecordingStartTime && RecordingTime - gRecordingStartTime >= LengthLimit)
@@ -3769,11 +3769,12 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 		LeaveCriticalSection(&gVideoEncodeLock);
 	}
 
-	if (gConfig.EnableLimitLength || gConfig.EnableLimitSize)
+	if ((gConfig.EnableLimitLength && gConfig.LimitLength > 0) ||
+		(gConfig.EnableLimitSize && gConfig.LimitSize > 0))
 	{
 		BOOL Stop = FALSE;
 
-		if (gConfig.EnableLimitLength)
+		if (gConfig.EnableLimitLength && gConfig.LimitLength > 0)
 		{
 			// Count from the recording start, not from the first captured frame:
 			// the encoder thread sets StartTime asynchronously now, and a frame
@@ -3784,7 +3785,7 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 				Stop = TRUE;
 			}
 		}
-		if (gConfig.EnableLimitSize && !Stop)
+		if (gConfig.EnableLimitSize && gConfig.LimitSize > 0 && !Stop)
 		{
 			UINT64 FileSize;
 			DWORD Bitrate, LengthMsec;
