@@ -8,6 +8,7 @@
 #include <d3d11_4.h>
 #include <mfidl.h>
 #include <mfreadwrite.h>
+#include <stdlib.h>
 
 //
 // interface
@@ -20,6 +21,49 @@
 #define ENCODER_AUDIO_BACKPRESSURE_RETRY_LIMIT 8
 #define ENCODER_AUDIO_RETRY_WAIT_MS 25
 #define ENCODER_AUDIO_DRAIN_WAIT_MS 250
+
+// Every IMFSinkWriter / IMFTransform call happens on one encoder thread. The
+// producers (capture, video update, audio) only enqueue work, so a call that
+// stops making progress can no longer block capture, audio or the UI thread.
+#define ENCODER_WORK_QUEUE_CAPACITY 128
+#define ENCODER_STOP_JOIN_MS 5000
+#define ENCODER_STALL_TIMEOUT_MS 8000
+
+enum
+{
+	ENCODER_WORK_NONE = 0,
+	ENCODER_WORK_VIDEO_FRAME,
+	ENCODER_WORK_VIDEO_TICK,
+	ENCODER_WORK_AUDIO_SYSTEM,
+	ENCODER_WORK_AUDIO_MIC,
+};
+
+enum
+{
+	ENCODER_STAGE_IDLE = 0,
+	ENCODER_STAGE_VIDEO_WRITE,
+	ENCODER_STAGE_VIDEO_TICK,
+	ENCODER_STAGE_AUDIO_INPUT,
+	ENCODER_STAGE_AUDIO_OUTPUT,
+	ENCODER_STAGE_AUDIO_WRITE,
+	ENCODER_STAGE_MIC_INPUT,
+	ENCODER_STAGE_MIC_OUTPUT,
+	ENCODER_STAGE_MIC_WRITE,
+	ENCODER_STAGE_FLUSH_AUDIO,
+	ENCODER_STAGE_FLUSH_MIC,
+	ENCODER_STAGE_FINALIZE,
+};
+
+typedef struct
+{
+	int Kind;
+	DWORD SampleIndex;
+	UINT64 Time;
+	UINT64 TimePeriod;
+	void* AudioData;
+	UINT32 FrameCount;
+}
+EncoderWorkItem;
 
 typedef struct
 {
@@ -50,13 +94,38 @@ typedef struct
 	IMFSample*        VideoSample[ENCODER_VIDEO_BUFFER_COUNT];
 	_Atomic(uint64_t) VideoSampleAvailable;
 
-	BOOL   VideoDiscontinuity;
+	volatile LONG VideoDiscontinuity;
 	UINT64 VideoLastTime;
 	BOOL   VideoHaveLastFrame;
-	BOOL   WriteFailed; // a sink writer call failed; the recording cannot continue
+	volatile LONG WriteFailed; // a sink writer call failed; the recording cannot continue
 	DWORD  VideoLastFrameSampleIndex;
 	LONGLONG AudioNextSampleTime;
 	LONGLONG MicNextSampleTime;
+
+	// Encoder-owner thread and its queue. The queue lock is never held across
+	// a writer call; it only protects the ring itself and the accepting flag.
+	HANDLE           WorkerThread;
+	HANDLE           WorkerEvent;
+	CRITICAL_SECTION QueueLock;
+	EncoderWorkItem  Queue[ENCODER_WORK_QUEUE_CAPACITY];
+	int              QueueHead;
+	int              QueueTail;
+	int              QueueCount;
+	volatile LONG    QueueAccepting;
+	volatile LONG    DrainRequested;
+	volatile LONG    FinalizeOk;
+	volatile LONG    WorkerExited;
+	volatile LONG    WorkerStage;
+	_Atomic(uint64_t) WorkerProgressTick;
+	_Atomic(uint64_t) WorkerStageTick;
+	_Atomic(uint64_t) StatsFileSize;
+	_Atomic(uint64_t) StatsLengthMsec;
+	_Atomic(uint32_t) StatsBitrate;
+	UINT64           LastStatsTick;
+	volatile LONG    StatsValid;
+	BOOL             StopTimedOut;
+	BOOL             Abandoned;
+	UINT64           TimePeriod;
 
 	IMFTransform*     Resampler;
 	IMFSample*        AudioSample[ENCODER_AUDIO_BUFFER_COUNT];
@@ -70,6 +139,7 @@ typedef struct
 	IMFSample*        MicSample[ENCODER_AUDIO_BUFFER_COUNT];
 	_Atomic(uint64_t) MicSampleAvailable;
 
+
 	IMFSample*      MicInputSample;
 	DWORD           MicFrameSize;
 	DWORD           MicSampleRate;
@@ -79,6 +149,8 @@ typedef struct
 	_Atomic(uint64_t) DiagVideoStreamTicks;
 	_Atomic(uint64_t) DiagAudioBackpressure;
 	_Atomic(uint64_t) DiagMicBackpressure;
+	_Atomic(uint64_t) DiagAudioDropped;
+	_Atomic(uint64_t) DiagMicDropped;
 #endif
 }
 Encoder;
@@ -91,6 +163,8 @@ typedef struct
 	uint64_t VideoStreamTicks;
 	uint64_t AudioBackpressure;
 	uint64_t MicBackpressure;
+	uint64_t AudioDropped;
+	uint64_t MicDropped;
 }
 EncoderDiagnostics;
 #endif
@@ -111,6 +185,11 @@ EncoderConfig;
 static void Encoder_Init(Encoder* Encoder);
 static BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config);
 static BOOL Encoder_Stop(Encoder* Encoder);
+static BOOL Encoder_IsStalled(Encoder* Encoder);
+static void Encoder_GetStatsSnapshot(Encoder* Encoder, DWORD* Bitrate, DWORD* LengthMsec, UINT64* FileSize);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static LPCWSTR Encoder_StageName(int Stage);
+#endif
 
 static BOOL Encoder_NewFrame(Encoder* Encoder, ID3D11Texture2D* Texture, RECT Rect, UINT64 Time, UINT64 TimePeriod);
 static BOOL Encoder_NewSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod);
@@ -133,6 +212,119 @@ static void Encoder_GetDiagnostics(Encoder* Encoder, EncoderDiagnostics* Out);
 #include <wmcodecdsp.h>
 
 #define MFT64(high, low) (((UINT64)high << 32) | (low))
+
+//
+// Encoder work queue. Producers never call the sink writer; they hand work to
+// the encoder thread. Enqueue never blocks: a full queue is a dropped frame or
+// a deferred audio block.
+//
+
+static UINT64 Encoder__Now(void)
+{
+	LARGE_INTEGER Time;
+	QueryPerformanceCounter(&Time);
+	return (UINT64)Time.QuadPart;
+}
+
+static void Encoder__SetStage(Encoder* Encoder, int Stage)
+{
+	atomic_store_explicit(&Encoder->WorkerStageTick, Encoder__Now(), memory_order_relaxed);
+	InterlockedExchange(&Encoder->WorkerStage, Stage);
+}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static LPCWSTR Encoder_StageName(int Stage)
+{
+	switch (Stage)
+	{
+		case ENCODER_STAGE_VIDEO_WRITE:  return L"video.write_sample";
+		case ENCODER_STAGE_VIDEO_TICK:   return L"video.stream_tick";
+		case ENCODER_STAGE_AUDIO_INPUT:  return L"audio.process_input";
+		case ENCODER_STAGE_AUDIO_OUTPUT: return L"audio.process_output";
+		case ENCODER_STAGE_AUDIO_WRITE:  return L"audio.write_sample";
+		case ENCODER_STAGE_MIC_INPUT:    return L"mic.process_input";
+		case ENCODER_STAGE_MIC_OUTPUT:   return L"mic.process_output";
+		case ENCODER_STAGE_MIC_WRITE:    return L"mic.write_sample";
+		case ENCODER_STAGE_FLUSH_AUDIO:  return L"audio.flush";
+		case ENCODER_STAGE_FLUSH_MIC:    return L"mic.flush";
+		case ENCODER_STAGE_FINALIZE:     return L"finalize";
+		default:                         return L"idle";
+	}
+}
+#endif
+
+static BOOL Encoder__Enqueue(Encoder* Encoder, const EncoderWorkItem* Item)
+{
+	BOOL Queued = FALSE;
+
+	EnterCriticalSection(&Encoder->QueueLock);
+	if (InterlockedCompareExchange(&Encoder->QueueAccepting, 0, 0) && Encoder->QueueCount < ENCODER_WORK_QUEUE_CAPACITY)
+	{
+		Encoder->Queue[Encoder->QueueTail] = *Item;
+		Encoder->QueueTail = (Encoder->QueueTail + 1) % ENCODER_WORK_QUEUE_CAPACITY;
+		Encoder->QueueCount++;
+		Queued = TRUE;
+	}
+	LeaveCriticalSection(&Encoder->QueueLock);
+
+	if (Queued)
+	{
+		SetEvent(Encoder->WorkerEvent);
+	}
+	return Queued;
+}
+
+static BOOL Encoder__Dequeue(Encoder* Encoder, EncoderWorkItem* Item)
+{
+	BOOL Taken = FALSE;
+
+	EnterCriticalSection(&Encoder->QueueLock);
+	if (Encoder->QueueCount > 0)
+	{
+		*Item = Encoder->Queue[Encoder->QueueHead];
+		Encoder->QueueHead = (Encoder->QueueHead + 1) % ENCODER_WORK_QUEUE_CAPACITY;
+		Encoder->QueueCount--;
+		Taken = TRUE;
+	}
+	LeaveCriticalSection(&Encoder->QueueLock);
+
+	return Taken;
+}
+
+static int Encoder__QueueDepth(Encoder* Encoder)
+{
+	EnterCriticalSection(&Encoder->QueueLock);
+	int Depth = Encoder->QueueCount;
+	LeaveCriticalSection(&Encoder->QueueLock);
+	return Depth;
+}
+
+static void Encoder__ReleaseVideoSample(Encoder* Encoder, DWORD Index)
+{
+	atomic_fetch_or(&Encoder->VideoSampleAvailable, 1ULL << Index);
+	WakeByAddressSingle((PVOID)&Encoder->VideoSampleAvailable);
+}
+
+static void Encoder__QueueInit(Encoder* Encoder)
+{
+	Encoder->QueueHead = 0;
+	Encoder->QueueTail = 0;
+	Encoder->QueueCount = 0;
+	InterlockedExchange(&Encoder->QueueAccepting, 0);
+	InterlockedExchange(&Encoder->DrainRequested, 0);
+	InterlockedExchange(&Encoder->FinalizeOk, 0);
+	InterlockedExchange(&Encoder->WorkerExited, 0);
+	InterlockedExchange(&Encoder->StatsValid, 0);
+	InterlockedExchange(&Encoder->WorkerStage, ENCODER_STAGE_IDLE);
+	atomic_store(&Encoder->WorkerProgressTick, Encoder__Now());
+	atomic_store(&Encoder->WorkerStageTick, Encoder__Now());
+	atomic_store(&Encoder->StatsFileSize, 0);
+	atomic_store(&Encoder->StatsLengthMsec, 0);
+	Encoder->StopTimedOut = FALSE;
+	Encoder->Abandoned = FALSE;
+}
+
+static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg);
 
 static HRESULT STDMETHODCALLTYPE Encoder__QueryInterface(IMFAsyncCallback* this, REFIID riid, void** Object)
 {
@@ -443,10 +635,24 @@ void Encoder_Init(Encoder* Encoder)
 	Encoder->VideoSampleCallback.lpVtbl = &Encoder__VideoSampleCallbackVtbl;
 	Encoder->AudioSampleCallback.lpVtbl = &Encoder__AudioSampleCallbackVtbl;
 	Encoder->MicSampleCallback.lpVtbl = &Encoder__MicSampleCallbackVtbl;
+
+	// Owned for the life of the process: the queue lock and the worker wake
+	// event outlive individual recordings so a late producer can never race
+	// teardown of either.
+	InitializeCriticalSection(&Encoder->QueueLock);
+	Encoder->WorkerEvent = CreateEventW(NULL, FALSE, FALSE, NULL);
+	Encoder->WorkerThread = NULL;
+	Encoder->Abandoned = FALSE;
+	Encoder->StopTimedOut = FALSE;
 }
 
 BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config)
 {
+	if (Encoder->Abandoned || Encoder->WorkerThread != NULL)
+	{
+		return FALSE;
+	}
+
 	ID3D11DeviceContext* Context;
 	ID3D11Device_GetImmediateContext(Device, &Context);
 
@@ -977,9 +1183,10 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	Encoder->OutputHeight = OutputHeight;
 	Encoder->FramerateNum = Config->FramerateNum;
 	Encoder->FramerateDen = Config->FramerateDen;
-	Encoder->VideoDiscontinuity = FALSE;
+	Encoder->VideoDiscontinuity = 0;
+	Encoder->LastStatsTick = 0;
 	Encoder->VideoHaveLastFrame = FALSE;
-	Encoder->WriteFailed = FALSE;
+	InterlockedExchange(&Encoder->WriteFailed, 0);
 	Encoder->VideoLastFrameSampleIndex = 0;
 	Encoder->VideoLastTime = 0x8000000000000000ULL; // some large time in future
 
@@ -1059,13 +1266,42 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	atomic_store_explicit(&Encoder->DiagVideoStreamTicks, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagAudioBackpressure, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagMicBackpressure, 0, memory_order_relaxed);
+	atomic_store_explicit(&Encoder->DiagAudioDropped, 0, memory_order_relaxed);
+	atomic_store_explicit(&Encoder->DiagMicDropped, 0, memory_order_relaxed);
 #endif
 	Encoder->Writer = Writer;
 	Writer = NULL;
 	Resampler = NULL;
 	Result = TRUE;
 
+	// Last step: start the thread that owns every writer/MFT call. From here
+	// on, the capture, update and audio paths only enqueue work.
+	Encoder->TimePeriod = 0;
+	Encoder__QueueInit(Encoder);
+	if (Encoder->WorkerEvent == NULL)
+	{
+		Result = FALSE;
+	}
+	else
+	{
+		Encoder->WorkerThread = CreateThread(NULL, 0, &Encoder__WorkerProc, Encoder, 0, NULL);
+		if (Encoder->WorkerThread == NULL)
+		{
+			Result = FALSE;
+		}
+		else
+		{
+			InterlockedExchange(&Encoder->QueueAccepting, 1);
+		}
+	}
+
 bail:
+	if (!Result && Encoder->Writer != NULL)
+	{
+		IMFSinkWriter_Release(Encoder->Writer);
+		Encoder->Writer = NULL;
+		DeleteFileW(FileName);
+	}
 	if (Resampler)
 	{
 		IMFTransform_Release(Resampler);
@@ -1082,10 +1318,11 @@ bail:
 	return Result;
 }
 
-BOOL Encoder_Stop(Encoder* Encoder)
+static BOOL Encoder__Finalize(Encoder* Encoder)
 {
 	if (Encoder->AudioStreamIndex >= 0)
 	{
+		Encoder__SetStage(Encoder, ENCODER_STAGE_FLUSH_AUDIO);
 		HR(IMFTransform_ProcessMessage(Encoder->Resampler, MFT_MESSAGE_COMMAND_DRAIN, 0));
 		Encoder__OutputAudioSamples(Encoder, ENCODER_AUDIO_DRAIN_WAIT_MS);
 		IMFTransform_Release(Encoder->Resampler);
@@ -1094,6 +1331,7 @@ BOOL Encoder_Stop(Encoder* Encoder)
 
 	if (Encoder->MicStreamIndex >= 0)
 	{
+		Encoder__SetStage(Encoder, ENCODER_STAGE_FLUSH_MIC);
 		HR(IMFTransform_ProcessMessage(Encoder->MicResampler, MFT_MESSAGE_COMMAND_DRAIN, 0));
 		Encoder__OutputMicSamples(Encoder, ENCODER_AUDIO_DRAIN_WAIT_MS);
 		IMFTransform_Release(Encoder->MicResampler);
@@ -1101,6 +1339,7 @@ BOOL Encoder_Stop(Encoder* Encoder)
 
 	// The caller renames the temporary file on success and keeps it on failure,
 	// so a file that cannot be finished is never presented as a normal save.
+	Encoder__SetStage(Encoder, ENCODER_STAGE_FINALIZE);
 	HRESULT FinalizeResult = E_FAIL;
 	if (Encoder->Writer)
 	{
@@ -1140,7 +1379,40 @@ BOOL Encoder_Stop(Encoder* Encoder)
 	ID3D11Multithread_Release(Encoder->Multithread);
 	ID3D11DeviceContext_Release(Encoder->Context);
 
+	Encoder__SetStage(Encoder, ENCODER_STAGE_IDLE);
 	return SUCCEEDED(FinalizeResult);
+}
+
+BOOL Encoder_Stop(Encoder* Encoder)
+{
+	if (Encoder->Abandoned || Encoder->WorkerThread == NULL)
+	{
+		return FALSE;
+	}
+
+	// Stop accepting new work first, under the same lock the producers use, so
+	// an item either precedes the drain or is rejected. Then let the worker
+	// empty the queue and finalize, with a deadline. A writer call that never
+	// returns must not turn stop into an unkillable state again.
+	EnterCriticalSection(&Encoder->QueueLock);
+	InterlockedExchange(&Encoder->QueueAccepting, 0);
+	InterlockedExchange(&Encoder->DrainRequested, 1);
+	LeaveCriticalSection(&Encoder->QueueLock);
+	SetEvent(Encoder->WorkerEvent);
+
+	if (WaitForSingleObject(Encoder->WorkerThread, ENCODER_STOP_JOIN_MS) != WAIT_OBJECT_0)
+	{
+		// The worker is stuck inside a writer call. Leave it, and everything it
+		// references, alone: the process exits with the encoder abandoned.
+		Encoder->StopTimedOut = TRUE;
+		Encoder->Abandoned = TRUE;
+		return FALSE;
+	}
+
+	CloseHandle(Encoder->WorkerThread);
+	Encoder->WorkerThread = NULL;
+
+	return InterlockedCompareExchange(&Encoder->FinalizeOk, 0, 0) != 0;
 }
 
 static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Timestamp)
@@ -1149,10 +1421,9 @@ static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Ti
 	HR(IMFSample_SetSampleDuration(Sample, MFllMulDiv(Encoder->FramerateDen, MF_UNITS_PER_SECOND, Encoder->FramerateNum, 0)));
 	HR(IMFSample_SetSampleTime(Sample, Timestamp));
 
-	if (Encoder->VideoDiscontinuity)
+	if (InterlockedExchange(&Encoder->VideoDiscontinuity, 0))
 	{
 		HR(IMFSample_SetUINT32(Sample, &MFSampleExtension_Discontinuity, TRUE));
-		Encoder->VideoDiscontinuity = FALSE;
 	}
 	else
 	{
@@ -1169,7 +1440,7 @@ static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Ti
 	{
 		// A refused write means the file is no longer being written; the capture
 		// side stops the recording so disk-full cannot masquerade as dropped frames.
-		Encoder->WriteFailed = TRUE;
+		InterlockedExchange(&Encoder->WriteFailed, 1);
 		atomic_fetch_or(&Encoder->VideoSampleAvailable, 1ULL << Index);
 		Assert(SUCCEEDED(Hr));
 		return FALSE;
@@ -1208,29 +1479,15 @@ static BOOL Encoder__TryTakeVideoSample(Encoder* Encoder, DWORD WaitTimeoutMs, D
 
 BOOL Encoder_NewFrame(Encoder* Encoder, ID3D11Texture2D* Texture, RECT Rect, UINT64 Time, UINT64 TimePeriod)
 {
-	UINT64 FramePeriod = DIV_ROUND_UP((UINT64)TimePeriod * Encoder->FramerateDen, Encoder->FramerateNum);
-	FramePeriod = max(1, FramePeriod);
-
-	// Keep timeline progression bounded after long stalls/backpressure so timestamp jumps do not cause multi-second freezes.
-	if (Encoder->StartTime != 0 && Encoder->VideoHaveLastFrame)
-	{
-		UINT64 MaxTime = Encoder->VideoLastTime + FramePeriod * ENCODER_VIDEO_MAX_TIMESTAMP_STEP_FRAMES;
-		if ((int64_t)(Time - MaxTime) > 0)
-		{
-			Time = MaxTime;
-		}
-	}
+	Encoder->TimePeriod = TimePeriod;
 
 	DWORD Index;
 	if (!Encoder__TryTakeVideoSample(Encoder, 2, &Index))
 	{
-		// dropped frame
-		LONGLONG Timestamp = MFllMulDiv(Time - Encoder->StartTime, MF_UNITS_PER_SECOND, TimePeriod, 0);
-		HR(IMFSinkWriter_SendStreamTick(Encoder->Writer, Encoder->VideoStreamIndex, Timestamp));
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-		atomic_fetch_add_explicit(&Encoder->DiagVideoStreamTicks, 1, memory_order_relaxed);
-#endif
-		Encoder->VideoDiscontinuity = TRUE;
+		// Dropped frame: no sample was free. No stream tick here any more - the
+		// writer belongs to the encoder thread. The gap is marked for the next
+		// written frame, or filled by Encoder_Update if capture itself stalls.
+		InterlockedExchange(&Encoder->VideoDiscontinuity, 1);
 		return FALSE;
 	}
 
@@ -1271,18 +1528,20 @@ BOOL Encoder_NewFrame(Encoder* Encoder, ID3D11Texture2D* Texture, RECT Rect, UIN
 	ID3D11DeviceContext_Flush(Context);
 	ID3D11Multithread_Leave(Encoder->Multithread);
 
-	// setup input time & duration
-	if (Encoder->StartTime == 0)
+	EncoderWorkItem Item = { 0 };
+	Item.Kind = ENCODER_WORK_VIDEO_FRAME;
+	Item.SampleIndex = Index;
+	Item.Time = Time;
+	Item.TimePeriod = TimePeriod;
+	if (!Encoder__Enqueue(Encoder, &Item))
 	{
-		Encoder->StartTime = Time;
-	}
-
-	LONGLONG Timestamp = MFllMulDiv(Time - Encoder->StartTime, MF_UNITS_PER_SECOND, TimePeriod, 0);
-	if (!Encoder__WriteVideoSample(Encoder, Index, Timestamp))
-	{
+		// The encoder thread is behind. Drop this frame instead of blocking the
+		// capture callback on the writer, which is what used to wedge stop.
+		Encoder__ReleaseVideoSample(Encoder, Index);
+		InterlockedExchange(&Encoder->VideoDiscontinuity, 1);
 		return FALSE;
 	}
-	Encoder->VideoLastTime = Time;
+
 	return TRUE;
 }
 
@@ -1372,13 +1631,52 @@ static IMFMediaBufferVtbl EncoderAudioBufferVtbl =
 	.GetMaxLength     = &EncoderAudioBuffer__GetMaxLength,
 };
 
-BOOL Encoder_NewSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod)
+// Producer side: copy the block and hand it to the encoder thread. FALSE means
+// the queue is full, which the caller treats exactly like MFT backpressure:
+// keep the block pending and retry on the next tick.
+static BOOL Encoder__EnqueueAudio(Encoder* Encoder, int Kind, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod, DWORD FrameSize)
 {
 	if (FrameCount == 0)
 	{
 		return TRUE;
 	}
 
+	DWORD ByteCount = FrameCount * FrameSize;
+	void* Copy = malloc(ByteCount);
+	if (Copy == NULL)
+	{
+		return FALSE;
+	}
+	CopyMemory(Copy, Samples, ByteCount);
+
+	EncoderWorkItem Item = { 0 };
+	Item.Kind = Kind;
+	Item.Time = Time;
+	Item.TimePeriod = TimePeriod;
+	Item.AudioData = Copy;
+	Item.FrameCount = FrameCount;
+	if (!Encoder__Enqueue(Encoder, &Item))
+	{
+		free(Copy);
+		return FALSE;
+	}
+	return TRUE;
+}
+
+BOOL Encoder_NewSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod)
+{
+	Encoder->TimePeriod = TimePeriod;
+	return Encoder__EnqueueAudio(Encoder, ENCODER_WORK_AUDIO_SYSTEM, Samples, FrameCount, Time, TimePeriod, Encoder->AudioFrameSize);
+}
+
+BOOL Encoder_NewMicSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod)
+{
+	Encoder->TimePeriod = TimePeriod;
+	return Encoder__EnqueueAudio(Encoder, ENCODER_WORK_AUDIO_MIC, Samples, FrameCount, Time, TimePeriod, Encoder->MicFrameSize);
+}
+
+static BOOL Encoder__WriteAudioSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod)
+{
 	DWORD ByteCount = FrameCount * Encoder->AudioFrameSize;
 	IMFSample* AudioSample = Encoder->AudioInputSample;
 	IMFMediaBuffer* InputBuffer;
@@ -1408,19 +1706,18 @@ BOOL Encoder_NewSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UIN
 	if (!Encoder__SubmitAudioInput(Encoder, Encoder->Resampler, AudioSample, FALSE))
 	{
 		HR(IMFSample_RemoveAllBuffers(AudioSample));
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		atomic_fetch_add_explicit(&Encoder->DiagAudioDropped, 1, memory_order_relaxed);
+#endif
 		return FALSE;
 	}
 
 	HR(IMFSample_RemoveAllBuffers(AudioSample));
 	return TRUE;
 }
-BOOL Encoder_NewMicSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod)
-{
-	if (FrameCount == 0)
-	{
-		return TRUE;
-	}
 
+static BOOL Encoder__WriteMicSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, UINT64 Time, UINT64 TimePeriod)
+{
 	DWORD ByteCount = FrameCount * Encoder->MicFrameSize;
 	IMFSample* MicSample = Encoder->MicInputSample;
 	IMFMediaBuffer* InputBuffer;
@@ -1450,6 +1747,9 @@ BOOL Encoder_NewMicSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, 
 	if (!Encoder__SubmitAudioInput(Encoder, Encoder->MicResampler, MicSample, TRUE))
 	{
 		HR(IMFSample_RemoveAllBuffers(MicSample));
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		atomic_fetch_add_explicit(&Encoder->DiagMicDropped, 1, memory_order_relaxed);
+#endif
 		return FALSE;
 	}
 
@@ -1460,6 +1760,21 @@ BOOL Encoder_NewMicSamples(Encoder* Encoder, LPCVOID Samples, DWORD FrameCount, 
 
 void Encoder_Update(Encoder* Encoder, UINT64 Time, UINT64 TimePeriod)
 {
+	Encoder->TimePeriod = TimePeriod;
+
+	EncoderWorkItem Item = { 0 };
+	Item.Kind = ENCODER_WORK_VIDEO_TICK;
+	Item.Time = Time;
+	Item.TimePeriod = TimePeriod;
+	// A full queue means the encoder is already saturated; the next update or
+	// the next frame carries the timeline forward.
+	Encoder__Enqueue(Encoder, &Item);
+}
+
+static void Encoder__UpdateOnWorker(Encoder* Encoder, UINT64 Time, UINT64 TimePeriod)
+{
+	Encoder__SetStage(Encoder, ENCODER_STAGE_VIDEO_TICK);
+
 	if (Encoder->StartTime == 0)
 	{
 		return;
@@ -1499,7 +1814,7 @@ void Encoder_Update(Encoder* Encoder, UINT64 Time, UINT64 TimePeriod)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		atomic_fetch_add_explicit(&Encoder->DiagVideoStreamTicks, 1, memory_order_relaxed);
 #endif
-		Encoder->VideoDiscontinuity = TRUE;
+		Encoder->VideoDiscontinuity = 1;
 	}
 }
 
@@ -1532,6 +1847,171 @@ void Encoder_GetStats(Encoder* Encoder, DWORD* Bitrate, DWORD* LengthMsec, UINT6
 
 }
 
+void Encoder_GetStatsSnapshot(Encoder* Encoder, DWORD* Bitrate, DWORD* LengthMsec, UINT64* FileSize)
+{
+	if (InterlockedCompareExchange(&Encoder->StatsValid, 0, 0) == 0)
+	{
+		*Bitrate = 0;
+		*LengthMsec = 0;
+		*FileSize = 0;
+		return;
+	}
+	*Bitrate = (DWORD)atomic_load_explicit(&Encoder->StatsBitrate, memory_order_relaxed);
+	*LengthMsec = (DWORD)atomic_load_explicit(&Encoder->StatsLengthMsec, memory_order_relaxed);
+	*FileSize = atomic_load_explicit(&Encoder->StatsFileSize, memory_order_relaxed);
+}
+
+static void Encoder__UpdateStatsSnapshot(Encoder* Encoder)
+{
+	UINT64 TimePeriod = Encoder->TimePeriod;
+	UINT64 Now = Encoder__Now();
+	if (TimePeriod == 0 || Now - Encoder->LastStatsTick < TimePeriod / 2)
+	{
+		return;
+	}
+
+	DWORD Bitrate, LengthMsec;
+	UINT64 FileSize;
+	Encoder_GetStats(Encoder, &Bitrate, &LengthMsec, &FileSize);
+	atomic_store_explicit(&Encoder->StatsBitrate, (uint32_t)Bitrate, memory_order_relaxed);
+	atomic_store_explicit(&Encoder->StatsLengthMsec, LengthMsec, memory_order_relaxed);
+	atomic_store_explicit(&Encoder->StatsFileSize, FileSize, memory_order_relaxed);
+	InterlockedExchange(&Encoder->StatsValid, 1);
+	Encoder->LastStatsTick = Now;
+}
+
+static void Encoder__WriteVideoFrame(Encoder* Encoder, DWORD Index, UINT64 Time, UINT64 TimePeriod)
+{
+	UINT64 FramePeriod = DIV_ROUND_UP((UINT64)TimePeriod * Encoder->FramerateDen, Encoder->FramerateNum);
+	FramePeriod = max(1, FramePeriod);
+
+	if (Encoder->StartTime == 0)
+	{
+		Encoder->StartTime = Time;
+	}
+
+	// Keep timeline progression bounded after long stalls/backpressure so
+	// timestamp jumps cannot cause multi-second freezes.
+	if (Encoder->VideoHaveLastFrame)
+	{
+		UINT64 MaxTime = Encoder->VideoLastTime + FramePeriod * ENCODER_VIDEO_MAX_TIMESTAMP_STEP_FRAMES;
+		if ((int64_t)(Time - MaxTime) > 0)
+		{
+			Time = MaxTime;
+		}
+	}
+
+	Encoder__SetStage(Encoder, ENCODER_STAGE_VIDEO_WRITE);
+	LONGLONG Timestamp = MFllMulDiv(Time - Encoder->StartTime, MF_UNITS_PER_SECOND, TimePeriod, 0);
+	if (!Encoder__WriteVideoSample(Encoder, Index, Timestamp))
+	{
+		return;
+	}
+	Encoder->VideoLastTime = Time;
+	Encoder__UpdateStatsSnapshot(Encoder);
+}
+
+static void Encoder__ProcessItem(Encoder* Encoder, const EncoderWorkItem* Item)
+{
+	switch (Item->Kind)
+	{
+		case ENCODER_WORK_VIDEO_FRAME:
+		{
+			Encoder__WriteVideoFrame(Encoder, Item->SampleIndex, Item->Time, Item->TimePeriod);
+			break;
+		}
+		case ENCODER_WORK_VIDEO_TICK:
+		{
+			Encoder__UpdateOnWorker(Encoder, Item->Time, Item->TimePeriod);
+			break;
+		}
+		case ENCODER_WORK_AUDIO_SYSTEM:
+		{
+			Encoder__SetStage(Encoder, ENCODER_STAGE_AUDIO_INPUT);
+			Encoder__WriteAudioSamples(Encoder, Item->AudioData, Item->FrameCount, Item->Time, Item->TimePeriod);
+			free(Item->AudioData);
+			break;
+		}
+		case ENCODER_WORK_AUDIO_MIC:
+		{
+			Encoder__SetStage(Encoder, ENCODER_STAGE_MIC_INPUT);
+			Encoder__WriteMicSamples(Encoder, Item->AudioData, Item->FrameCount, Item->Time, Item->TimePeriod);
+			free(Item->AudioData);
+			break;
+		}
+		default:
+		{
+			break;
+		}
+	}
+}
+
+static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
+{
+	Encoder* Encoder = Arg;
+
+	// The sink writer and MFTs are called only from this thread, so give it an
+	// MTA like the MF work queues rather than leaving it with no apartment.
+	HRESULT ComResult = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Text[96];
+		StrFormat(Text, L"encoder.worker_started tid=%lu", (unsigned long)GetCurrentThreadId());
+		AppendStopTrace(Text);
+	}
+#endif
+
+	for (;;)
+	{
+		WaitForSingleObject(Encoder->WorkerEvent, INFINITE);
+
+		for (;;)
+		{
+			EncoderWorkItem Item;
+			if (!Encoder__Dequeue(Encoder, &Item))
+			{
+				break;
+			}
+			Encoder__ProcessItem(Encoder, &Item);
+			atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
+		}
+
+		if (InterlockedCompareExchange(&Encoder->DrainRequested, 0, 0) && Encoder__QueueDepth(Encoder) == 0)
+		{
+			break;
+		}
+	}
+
+	BOOL Finalized = Encoder__Finalize(Encoder);
+	InterlockedExchange(&Encoder->FinalizeOk, Finalized ? 1 : 0);
+	InterlockedExchange(&Encoder->WorkerExited, 1);
+	if (SUCCEEDED(ComResult))
+	{
+		CoUninitialize();
+	}
+	return 0;
+}
+
+BOOL Encoder_IsStalled(Encoder* Encoder)
+{
+	if (Encoder->WorkerThread == NULL || InterlockedCompareExchange(&Encoder->WorkerExited, 0, 0))
+	{
+		return FALSE;
+	}
+	if (Encoder->Abandoned || Encoder->TimePeriod == 0)
+	{
+		return FALSE;
+	}
+	if (Encoder__QueueDepth(Encoder) == 0)
+	{
+		return FALSE;
+	}
+
+	UINT64 Progress = atomic_load_explicit(&Encoder->WorkerProgressTick, memory_order_relaxed);
+	UINT64 Now = Encoder__Now();
+	return Now > Progress && (Now - Progress) * 1000 / Encoder->TimePeriod >= ENCODER_STALL_TIMEOUT_MS;
+}
+
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 void Encoder_GetDiagnostics(Encoder* Encoder, EncoderDiagnostics* Out)
 {
@@ -1544,6 +2024,8 @@ void Encoder_GetDiagnostics(Encoder* Encoder, EncoderDiagnostics* Out)
 	Out->VideoStreamTicks = atomic_load_explicit(&Encoder->DiagVideoStreamTicks, memory_order_relaxed);
 	Out->AudioBackpressure = atomic_load_explicit(&Encoder->DiagAudioBackpressure, memory_order_relaxed);
 	Out->MicBackpressure = atomic_load_explicit(&Encoder->DiagMicBackpressure, memory_order_relaxed);
+	Out->AudioDropped = atomic_load_explicit(&Encoder->DiagAudioDropped, memory_order_relaxed);
+	Out->MicDropped = atomic_load_explicit(&Encoder->DiagMicDropped, memory_order_relaxed);
 }
 #endif
 

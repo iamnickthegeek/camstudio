@@ -44,6 +44,10 @@ static inline float fminf(float a, float b) { return (a < b) ? a : b; }
 #define CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS 1
 #endif
 
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+static void AppendStopTrace(LPCWSTR Stage);
+#endif
+
 #if defined(CAMSTUDIO_GIT_INFO)
 #	define CAMSTUDIO_CONFIG_TITLE "CamStudio " CAMSTUDIO_VERSION ", " __DATE__ " [" CAMSTUDIO_GIT_INFO "]"
 #else

@@ -63,6 +63,12 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define CMD_SETTINGS 3
 #define CMD_DONATE   4
 
+// Stop is a sequence of bounded waits. If the encoder thread stops making
+// progress, stop must fail in seconds and keep the unfinished file, not hang.
+#define STOP_PRODUCER_WAIT_MS 2000
+#define STOP_AUDIO_LOCK_WAIT_MS 1000
+#define STOP_AUDIO_DRAIN_BUDGET_MS 2000
+
 #define HOT_RECORD_WINDOW  1
 #define HOT_RECORD_MONITOR 2
 #define HOT_RECORD_REGION  3
@@ -132,7 +138,6 @@ static HANDLE gAudioEncodeThread;
 static HANDLE gAudioEncodeEvent;
 static CRITICAL_SECTION gAudioEncodeLock;
 static CRITICAL_SECTION gVideoEncodeLock;
-static CRITICAL_SECTION gEncoderLock;
 static volatile LONG gVideoEncoderBusyCount;
 static volatile LONG gVideoFrameEncodeBusyCount;
 static volatile LONG gVideoUpdateEncodeBusyCount;
@@ -152,6 +157,7 @@ static BOOL gCliMicEnabled;
 static BOOL gCliMinimize;
 static WCHAR gCliOutputPath[MAX_PATH];
 static int gExitCode;
+static volatile LONG gRecordingEncoderStalled;
 static WCHAR gHotkeyRegisterErrors[256];
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static UINT64 gDiagFrameCallbackCount;
@@ -688,17 +694,60 @@ static void EndVideoEncoderWork(volatile LONG* SpecificBusyCount)
 	}
 }
 
-static void WaitForVideoEncoderIdle(void)
+static UINT64 NowQpc(void)
 {
+	LARGE_INTEGER Time;
+	QueryPerformanceCounter(&Time);
+	return (UINT64)Time.QuadPart;
+}
+
+static UINT64 ElapsedMsSince(UINT64 Start)
+{
+	if (gTickFreq.QuadPart == 0 || Start == 0)
+	{
+		return 0;
+	}
+	UINT64 Now = NowQpc();
+	if (Now <= Start)
+	{
+		return 0;
+	}
+	return (Now - Start) * 1000 / (UINT64)gTickFreq.QuadPart;
+}
+
+static BOOL WaitForVideoEncoderIdle(DWORD TimeoutMs)
+{
+	UINT64 Start = NowQpc();
 	for (;;)
 	{
 		LONG Busy = InterlockedCompareExchange(&gVideoEncoderBusyCount, 0, 0);
 		if (Busy == 0)
 		{
-			return;
+			return TRUE;
 		}
 
-		WaitOnAddress((PVOID)&gVideoEncoderBusyCount, &Busy, sizeof(Busy), 100);
+		if (ElapsedMsSince(Start) >= TimeoutMs)
+		{
+			return FALSE;
+		}
+		WaitOnAddress((PVOID)&gVideoEncoderBusyCount, &Busy, sizeof(Busy), 50);
+	}
+}
+
+static BOOL EnterAudioEncodeLockWithTimeout(DWORD TimeoutMs)
+{
+	UINT64 Start = NowQpc();
+	for (;;)
+	{
+		if (TryEnterCriticalSection(&gAudioEncodeLock))
+		{
+			return TRUE;
+		}
+		if (ElapsedMsSince(Start) >= TimeoutMs)
+		{
+			return FALSE;
+		}
+		Sleep(1);
 	}
 }
 
@@ -966,9 +1015,8 @@ static BOOL SubmitMixedAudioSamples(const void* Samples, UINT32 Frames, UINT64 S
 		gAudioOutputRemainder = 0;
 	}
 
-	EnterCriticalSection(&gEncoderLock);
+	// Only enqueues; the writer call happens on the encoder thread.
 	BOOL Accepted = Encoder_NewSamples(&gEncoder, Samples, Frames, gAudioOutputTime, gTickFreq.QuadPart);
-	LeaveCriticalSection(&gEncoderLock);
 
 	if (Accepted)
 	{
@@ -979,7 +1027,7 @@ static BOOL SubmitMixedAudioSamples(const void* Samples, UINT32 Frames, UINT64 S
 	return Accepted;
 }
 
-static void EncodeCapturedAudio(BOOL DrainAll)
+static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 {
 	if (gEncoder.StartTime == 0)
 	{
@@ -1028,6 +1076,13 @@ static void EncodeCapturedAudio(BOOL DrainAll)
 			break;
 		}
 
+		// Stop drains a backlog on the UI thread; a budget keeps a congested
+		// encoder from turning that into a "Not responding" window.
+		if (DrainAll && DeadlineQpc != 0 && NowQpc() >= DeadlineQpc)
+		{
+			break;
+		}
+
 		BOOL HaveSystemData = HaveSystem ? PendingAudio_Load(System, &gAudio) : FALSE;
 		BOOL HaveMicData = HaveMic ? PendingAudio_Load(Mic, &gMicAudio) : FALSE;
 		if (!HaveSystemData && !HaveMicData)
@@ -1040,9 +1095,7 @@ static void EncodeCapturedAudio(BOOL DrainAll)
 		{
 			if (HaveSystemData)
 			{
-				EnterCriticalSection(&gEncoderLock);
 				BOOL Accepted = Encoder_NewSamples(&gEncoder, System->Samples, System->FrameCount, System->Time, gTickFreq.QuadPart);
-				LeaveCriticalSection(&gEncoderLock);
 				if (!Accepted)
 				{
 					break;
@@ -1056,9 +1109,7 @@ static void EncodeCapturedAudio(BOOL DrainAll)
 				{
 					ApplyMicrophoneVolume(Mic->Samples, Mic->FrameCount);
 				}
-				EnterCriticalSection(&gEncoderLock);
 				BOOL Accepted = Encoder_NewMicSamples(&gEncoder, Mic->Samples, Mic->FrameCount, Mic->Time, gTickFreq.QuadPart);
-				LeaveCriticalSection(&gEncoderLock);
 				if (!Accepted)
 				{
 					break;
@@ -1173,7 +1224,7 @@ static DWORD WINAPI AudioEncodeThreadProc(LPVOID Arg)
 				}
 				else
 				{
-					EncodeCapturedAudio(FALSE);
+					EncodeCapturedAudio(FALSE, 0);
 				}
 			}
 			LeaveCriticalSection(&gAudioEncodeLock);
@@ -1234,21 +1285,37 @@ static DWORD WINAPI VideoUpdateThreadProc(LPVOID Arg)
 			LeaveCriticalSection(&gVideoEncodeLock);
 			if (DoUpdate)
 			{
-				EnterCriticalSection(&gEncoderLock);
 				Encoder_Update(&gEncoder, RecordingTime, gTickFreq.QuadPart);
-				WriteFailed = gEncoder.WriteFailed;
+				WriteFailed = InterlockedCompareExchange(&gEncoder.WriteFailed, 0, 0) != 0;
 				if (WriteFailed)
 				{
 					// Record it before releasing the busy count: stop reads this
 					// flag only after the count reaches zero.
 					InterlockedExchange(&gRecordingWriteFailed, 1);
 				}
-				LeaveCriticalSection(&gEncoderLock);
 				EndVideoEncoderWork(&gVideoUpdateEncodeBusyCount);
 			}
 			if (WriteFailed)
 			{
 				HandleEncoderWriteFailure();
+			}
+
+			// The encoder thread is the only place a writer call can block. If
+			// it stops making progress with work waiting, end the recording
+			// instead of silently dropping everything from here on.
+			if (gRecording && InterlockedCompareExchange(&gRecordingEncoderStalled, 0, 0) == 0 && Encoder_IsStalled(&gEncoder))
+			{
+				InterlockedExchange(&gRecordingEncoderStalled, 1);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+				{
+					WCHAR Text[128];
+					StrFormat(Text, L"encoder.stalled stage=%ls queue=%d",
+						Encoder_StageName((int)InterlockedCompareExchange(&gEncoder.WorkerStage, 0, 0)),
+						Encoder__QueueDepth(&gEncoder));
+					AppendStopTrace(Text);
+				}
+#endif
+				PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
 			}
 		}
 	}
@@ -1402,9 +1469,7 @@ static void WriteCaptureDiagnosticsSidecar(void)
 	AudioCaptureDiagnostics MicDiag = { 0 };
 	BOOL ActiveSystemAudio = gAudio.RecordClient != NULL;
 	BOOL ActiveMicAudio = gMicAudio.RecordClient != NULL;
-	EnterCriticalSection(&gEncoderLock);
 	Encoder_GetDiagnostics(&gEncoder, &EncDiag);
-	LeaveCriticalSection(&gEncoderLock);
 	if (ActiveSystemAudio)
 	{
 		AudioCapture_GetDiagnostics(&gAudio, &SysDiag);
@@ -1434,6 +1499,8 @@ static void WriteCaptureDiagnosticsSidecar(void)
 		L"video_sample_wait_failures=%llu\r\n"
 		L"audio_backpressure_events=%llu\r\n"
 		L"mic_backpressure_events=%llu\r\n"
+		L"encoder_audio_dropped=%llu\r\n"
+		L"encoder_mic_dropped=%llu\r\n"
 		L"audio_overflow_count=%llu\r\n"
 		L"audio_near_overflow_count=%llu\r\n"
 		L"audio_max_buffered_bytes=%u\r\n"
@@ -1452,6 +1519,8 @@ static void WriteCaptureDiagnosticsSidecar(void)
 		(unsigned long long)EncDiag.VideoSampleWaitFailures,
 		(unsigned long long)EncDiag.AudioBackpressure,
 		(unsigned long long)EncDiag.MicBackpressure,
+		(unsigned long long)EncDiag.AudioDropped,
+		(unsigned long long)EncDiag.MicDropped,
 		(unsigned long long)SysDiag.OverflowCount,
 		(unsigned long long)SysDiag.NearOverflowCount,
 		SysDiag.MaxBufferedBytes,
@@ -1702,9 +1771,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			EncConfig.MicFormat = NULL;
 		}
 	}
-	EnterCriticalSection(&gEncoderLock);
 	BOOL StartedEncoder = Encoder_Start(&gEncoder, Device, gRecordingTempPath, &EncConfig);
-	LeaveCriticalSection(&gEncoderLock);
 	if (!StartedEncoder)
 	{
 		gRecordingTempPath[0] = 0;
@@ -1732,6 +1799,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	gRecordingLastFrame = 0;
 	gRecordingDroppedFrames = 0;
 	InterlockedExchange(&gRecordingWriteFailed, 0);
+	InterlockedExchange(&gRecordingEncoderStalled, 0);
 	InterlockedExchange(&gVideoEncoderBusyCount, 0);
 	InterlockedExchange(&gVideoFrameEncodeBusyCount, 0);
 	InterlockedExchange(&gVideoUpdateEncodeBusyCount, 0);
@@ -1760,8 +1828,16 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	{
 		SetTimer(gWindow, CAMSTUDIO_AUDIO_CAPTURE_TIMER, CAMSTUDIO_AUDIO_CAPTURE_INTERVAL, NULL);
 	}
-	SetTimer(gWindow, CAMSTUDIO_VIDEO_UPDATE_TIMER, CAMSTUDIO_VIDEO_UPDATE_INTERVAL, NULL);
-
+	UINT_PTR UpdateTimer = SetTimer(gWindow, CAMSTUDIO_VIDEO_UPDATE_TIMER, CAMSTUDIO_VIDEO_UPDATE_INTERVAL, NULL);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Text[96];
+		StrFormat(Text, L"timer.video_set ret=%llu", (unsigned long long)UpdateTimer);
+		AppendStopTrace(Text);
+	}
+#else
+	UNREFERENCED_PARAMETER(UpdateTimer);
+#endif
 	gRecording = TRUE;
 	UpdateTrayIcon(GetCurrentTrayIcon());
 	UpdateRecordingTrayTitle();
@@ -1817,9 +1893,13 @@ static void StopRecording(void)
 	AppendStopTrace(L"stop.video_encoder_wait_begin");
 	AppendVideoEncoderWaitCountsTrace(L"stop.video_encoder_wait_counts");
 #endif
-	WaitForVideoEncoderIdle();
+	// Producers no longer perform writer calls, so this is normally immediate.
+	// It still has a deadline: a producer stuck in GPU work must not stop us.
+	BOOL ProducersIdle = WaitForVideoEncoderIdle(STOP_PRODUCER_WAIT_MS);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-	AppendStopTrace(L"stop.video_encoder_wait_done");
+	AppendStopTrace(ProducersIdle ? L"stop.video_encoder_wait_done" : L"stop.video_encoder_wait_timeout");
+#else
+	(void)ProducersIdle;
 #endif
 
 	if (HasActiveAudioCapture())
@@ -1827,30 +1907,40 @@ static void StopRecording(void)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		AppendStopTrace(L"stop.audio_drain_begin");
 #endif
-		EnterCriticalSection(&gAudioEncodeLock);
+		// Bounded: the audio thread can be busy, and it must not be able to
+		// freeze the window on the way out.
+		if (EnterAudioEncodeLockWithTimeout(STOP_AUDIO_LOCK_WAIT_MS))
+		{
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-		AppendStopTrace(L"stop.audio_lock_acquired");
+			AppendStopTrace(L"stop.audio_lock_acquired");
 #endif
-		if (gAudio.RecordClient)
-		{
-			AudioCapture_Flush(&gAudio);
+			if (gAudio.RecordClient)
+			{
+				AudioCapture_Flush(&gAudio);
+			}
+			if (gMicAudio.RecordClient)
+			{
+				AudioCapture_Flush(&gMicAudio);
+			}
+			if (WasPaused)
+			{
+				DrainCapturedAudio();
+			}
+			else
+			{
+				EncodeCapturedAudio(TRUE, NowQpc() + (UINT64)STOP_AUDIO_DRAIN_BUDGET_MS * (UINT64)gTickFreq.QuadPart / 1000);
+			}
+			ResetPendingCapturedAudio();
+			LeaveCriticalSection(&gAudioEncodeLock);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+			AppendStopTrace(L"stop.audio_drain_done");
+#endif
 		}
-		if (gMicAudio.RecordClient)
-		{
-			AudioCapture_Flush(&gMicAudio);
-		}
-		if (WasPaused)
-		{
-			DrainCapturedAudio();
-		}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		else
 		{
-			EncodeCapturedAudio(TRUE);
+			AppendStopTrace(L"stop.audio_lock_timeout");
 		}
-		ResetPendingCapturedAudio();
-		LeaveCriticalSection(&gAudioEncodeLock);
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-		AppendStopTrace(L"stop.audio_drain_done");
 #endif
 	}
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
@@ -1877,18 +1967,18 @@ static void StopRecording(void)
 		AppendStopTrace(L"stop.audio_capture_stopped");
 #endif
 	}
-	EnterCriticalSection(&gVideoEncodeLock);
-	EnterCriticalSection(&gEncoderLock);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.encoder_stop_begin");
 #endif
+	// Bounded join: the encoder thread empties the queue and finalizes. If it
+	// stopped making progress inside MF, stop fails after the deadline and the
+	// unreadable .tmp is kept instead of hanging the app.
 	BOOL Finalized = Encoder_Stop(&gEncoder);
-	BOOL HaveContent = gEncoder.VideoHaveLastFrame;
+	BOOL EncoderTimedOut = gEncoder.StopTimedOut;
+	BOOL HaveContent = EncoderTimedOut ? FALSE : gEncoder.VideoHaveLastFrame;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-	AppendStopTrace(L"stop.encoder_stop_done");
+	AppendStopTrace(EncoderTimedOut ? L"stop.encoder_stop_timeout" : L"stop.encoder_stop_done");
 #endif
-	LeaveCriticalSection(&gEncoderLock);
-	LeaveCriticalSection(&gVideoEncodeLock);
 	BOOL WriteFailed = InterlockedCompareExchange(&gRecordingWriteFailed, 0, 0) != 0;
 	if (gRecordingTempPath[0])
 	{
@@ -1898,7 +1988,22 @@ static void StopRecording(void)
 			Renamed = MoveFileExW(gRecordingTempPath, gRecordingPath, MOVEFILE_COPY_ALLOWED | MOVEFILE_REPLACE_EXISTING);
 		}
 
-		if (!HaveContent && !WriteFailed)
+		if (EncoderTimedOut)
+		{
+			if (!gCliOneShot)
+			{
+				WCHAR Text[1024];
+				StrFormat(Text,
+					L"CamStudio's encoder stopped responding and the recording could not be finished.\n\n"
+					L"The unfinished file has been kept here:\n\n%ls\n\n"
+					L"It will not play until it is repaired. CamStudio will now close; "
+					L"please start it again before recording.",
+					gRecordingTempPath);
+				MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
+			}
+			StrCpyW(gRecordingPath, gRecordingTempPath);
+		}
+		else if (!HaveContent && !WriteFailed)
 		{
 			// No frame was ever encoded, so there is no usable recording to keep.
 			// Remove it rather than presenting an empty file as a normal save.
@@ -1910,7 +2015,20 @@ static void StopRecording(void)
 		}
 		else if (Finalized && Renamed)
 		{
-			if (WriteFailed)
+			if (InterlockedCompareExchange(&gRecordingEncoderStalled, 0, 0) != 0)
+			{
+				if (!gCliOneShot)
+				{
+					WCHAR Text[1024];
+					StrFormat(Text,
+						L"The encoder stopped responding for several seconds, so the recording was ended early. "
+						L"Everything recorded up to that point was saved here:\n\n%ls\n\n"
+						L"You can still play this file.",
+						gRecordingPath);
+					MessageBoxW(NULL, Text, L"Recording Stopped Early", MB_ICONWARNING);
+				}
+			}
+			else if (WriteFailed)
 			{
 				WCHAR Text[1024];
 				StrFormat(Text,
@@ -1976,7 +2094,9 @@ static void StopRecording(void)
 	DeleteStopTrace();
 #endif
 
-	if (gCliOneShot)
+	// A wedged encoder cannot be reused: its worker still owns the writer and
+	// everything the finalize would release. Leave it for process exit.
+	if (EncoderTimedOut || gCliOneShot)
 	{
 		PostMessageW(gWindow, WM_CLOSE, 0, 0);
 	}
@@ -2555,7 +2675,6 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		}
 		DeleteCriticalSection(&gAudioEncodeLock);
 		DeleteCriticalSection(&gVideoEncodeLock);
-		DeleteCriticalSection(&gEncoderLock);
 		RemoveTrayIcon(Window);
 		PostQuitMessage(0);
 		return 0;
@@ -2824,6 +2943,9 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 						UINT64 LengthLimit = (UINT64)gConfig.LimitLength * gTickFreq.QuadPart;
 						if (RecordingTime >= gRecordingStartTime && RecordingTime - gRecordingStartTime >= LengthLimit)
 						{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+							AppendStopTrace(L"timer.limit_stop");
+#endif
 							PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
 						}
 					}
@@ -3312,21 +3434,21 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 	if (DoEncode)
 	{
 		BeginVideoEncoderWork(&gVideoFrameEncodeBusyCount);
-		EnterCriticalSection(&gEncoderLock);
+		// GPU copy/resize/convert only. The writer call is queued for the
+		// encoder thread, so this can never block on MF.
 		if (!Encoder_NewFrame(&gEncoder, Frame->Texture, Frame->Rect, FrameTime, gTickFreq.QuadPart))
 		{
 			// TODO: maybe highlight tray icon when droppped frames are increasing too much?
 			gRecordingDroppedFrames++;
 			Dropped = TRUE;
 		}
-		WriteFailed = gEncoder.WriteFailed;
+		WriteFailed = InterlockedCompareExchange(&gEncoder.WriteFailed, 0, 0) != 0;
 		if (WriteFailed)
 		{
 			// Record it before releasing the busy count: stop reads this flag
 			// only after the count reaches zero.
 			InterlockedExchange(&gRecordingWriteFailed, 1);
 		}
-		LeaveCriticalSection(&gEncoderLock);
 		EndVideoEncoderWork(&gVideoFrameEncodeBusyCount);
 	}
 	if (WriteFailed)
@@ -3380,7 +3502,11 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 
 		if (gConfig.EnableLimitLength)
 		{
-			if (FrameTime - gEncoder.StartTime >= (UINT64)(gConfig.LimitLength * gTickFreq.QuadPart))
+			// Count from the recording start, not from the first captured frame:
+			// the encoder thread sets StartTime asynchronously now, and a frame
+			// can arrive before it has done so.
+			if (gRecordingStartTime != 0 && FrameTime >= gRecordingStartTime &&
+				FrameTime - gRecordingStartTime >= (UINT64)(gConfig.LimitLength * gTickFreq.QuadPart))
 			{
 				Stop = TRUE;
 			}
@@ -3389,9 +3515,8 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 		{
 			UINT64 FileSize;
 			DWORD Bitrate, LengthMsec;
-			EnterCriticalSection(&gEncoderLock);
-			Encoder_GetStats(&gEncoder, &Bitrate, &LengthMsec, &FileSize);
-			LeaveCriticalSection(&gEncoderLock);
+			// Snapshot written by the encoder thread; never a writer call here.
+			Encoder_GetStatsSnapshot(&gEncoder, &Bitrate, &LengthMsec, &FileSize);
 
 			// reserve 0.5% for mp4 format overhead (probably an overestimate)
 			if (1000 * FileSize >= (995ULL * gConfig.LimitSize) << 20)
@@ -3402,6 +3527,9 @@ static bool OnCaptureFrame(ScreenCapture* Capture, ScreenCaptureFrame* Frame)
 
 		if (Stop)
 		{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+			AppendStopTrace(L"frame.limit_stop");
+#endif
 			PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
 			return true;
 		}
@@ -3694,7 +3822,6 @@ void WinMainCRTStartup()
 	QueryPerformanceFrequency(&gTickFreq);
 	InitializeCriticalSection(&gAudioEncodeLock);
 	InitializeCriticalSection(&gVideoEncodeLock);
-	InitializeCriticalSection(&gEncoderLock);
 	gAudioEncodeThreadStop = FALSE;
 	InterlockedExchange(&gAudioEncodeRequested, 0);
 	gVideoUpdateThreadStop = FALSE;
@@ -3727,7 +3854,6 @@ void WinMainCRTStartup()
 		}
 		DeleteCriticalSection(&gAudioEncodeLock);
 		DeleteCriticalSection(&gVideoEncodeLock);
-		DeleteCriticalSection(&gEncoderLock);
 		MessageBoxW(NULL, L"Cannot initialize background worker threads!", CAMSTUDIO_TITLE, MB_ICONERROR);
 		ExitProcess(1);
 	}
