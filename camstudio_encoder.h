@@ -26,6 +26,7 @@
 // producers (capture, video update, audio) only enqueue work, so a call that
 // stops making progress can no longer block capture, audio or the UI thread.
 #define ENCODER_WORK_QUEUE_CAPACITY 128
+#define ENCODER_AUDIO_QUEUE_CAPACITY 128
 #define ENCODER_STOP_JOIN_MS 4000
 #define ENCODER_STALL_TIMEOUT_MS 8000
 
@@ -102,15 +103,21 @@ typedef struct
 	LONGLONG AudioNextSampleTime;
 	LONGLONG MicNextSampleTime;
 
-	// Encoder-owner thread and its queue. The queue lock is never held across
-	// a writer call; it only protects the ring itself and the accepting flag.
+	// Encoder-owner thread and its queues. Audio and video have separate rings
+	// so a congested audio MFT cannot fill the queue and starve video: that
+	// froze the video timeline after the first governor rate drop. The queue
+	// lock is never held across a writer call.
 	HANDLE           WorkerThread;
 	HANDLE           WorkerEvent;
 	CRITICAL_SECTION QueueLock;
-	EncoderWorkItem  Queue[ENCODER_WORK_QUEUE_CAPACITY];
+	EncoderWorkItem  Queue[ENCODER_WORK_QUEUE_CAPACITY]; // video frames and ticks
 	int              QueueHead;
 	int              QueueTail;
 	int              QueueCount;
+	EncoderWorkItem  AudioQueue[ENCODER_AUDIO_QUEUE_CAPACITY];
+	int              AudioQueueHead;
+	int              AudioQueueTail;
+	int              AudioQueueCount;
 	volatile LONG    QueueAccepting;
 	volatile LONG    DrainRequested;
 	volatile LONG    FinalizeOk;
@@ -257,14 +264,28 @@ static LPCWSTR Encoder_StageName(int Stage)
 static BOOL Encoder__Enqueue(Encoder* Encoder, const EncoderWorkItem* Item)
 {
 	BOOL Queued = FALSE;
+	BOOL Audio = Item->Kind == ENCODER_WORK_AUDIO_SYSTEM || Item->Kind == ENCODER_WORK_AUDIO_MIC;
 
 	EnterCriticalSection(&Encoder->QueueLock);
-	if (InterlockedCompareExchange(&Encoder->QueueAccepting, 0, 0) && Encoder->QueueCount < ENCODER_WORK_QUEUE_CAPACITY)
+	if (InterlockedCompareExchange(&Encoder->QueueAccepting, 0, 0))
 	{
-		Encoder->Queue[Encoder->QueueTail] = *Item;
-		Encoder->QueueTail = (Encoder->QueueTail + 1) % ENCODER_WORK_QUEUE_CAPACITY;
-		Encoder->QueueCount++;
-		Queued = TRUE;
+		if (Audio)
+		{
+			if (Encoder->AudioQueueCount < ENCODER_AUDIO_QUEUE_CAPACITY)
+			{
+				Encoder->AudioQueue[Encoder->AudioQueueTail] = *Item;
+				Encoder->AudioQueueTail = (Encoder->AudioQueueTail + 1) % ENCODER_AUDIO_QUEUE_CAPACITY;
+				Encoder->AudioQueueCount++;
+				Queued = TRUE;
+			}
+		}
+		else if (Encoder->QueueCount < ENCODER_WORK_QUEUE_CAPACITY)
+		{
+			Encoder->Queue[Encoder->QueueTail] = *Item;
+			Encoder->QueueTail = (Encoder->QueueTail + 1) % ENCODER_WORK_QUEUE_CAPACITY;
+			Encoder->QueueCount++;
+			Queued = TRUE;
+		}
 	}
 	LeaveCriticalSection(&Encoder->QueueLock);
 
@@ -275,7 +296,7 @@ static BOOL Encoder__Enqueue(Encoder* Encoder, const EncoderWorkItem* Item)
 	return Queued;
 }
 
-static BOOL Encoder__Dequeue(Encoder* Encoder, EncoderWorkItem* Item)
+static BOOL Encoder__DequeueVideo(Encoder* Encoder, EncoderWorkItem* Item)
 {
 	BOOL Taken = FALSE;
 
@@ -292,10 +313,27 @@ static BOOL Encoder__Dequeue(Encoder* Encoder, EncoderWorkItem* Item)
 	return Taken;
 }
 
+static BOOL Encoder__DequeueAudio(Encoder* Encoder, EncoderWorkItem* Item)
+{
+	BOOL Taken = FALSE;
+
+	EnterCriticalSection(&Encoder->QueueLock);
+	if (Encoder->AudioQueueCount > 0)
+	{
+		*Item = Encoder->AudioQueue[Encoder->AudioQueueHead];
+		Encoder->AudioQueueHead = (Encoder->AudioQueueHead + 1) % ENCODER_AUDIO_QUEUE_CAPACITY;
+		Encoder->AudioQueueCount--;
+		Taken = TRUE;
+	}
+	LeaveCriticalSection(&Encoder->QueueLock);
+
+	return Taken;
+}
+
 static int Encoder__QueueDepth(Encoder* Encoder)
 {
 	EnterCriticalSection(&Encoder->QueueLock);
-	int Depth = Encoder->QueueCount;
+	int Depth = Encoder->QueueCount + Encoder->AudioQueueCount;
 	LeaveCriticalSection(&Encoder->QueueLock);
 	return Depth;
 }
@@ -311,6 +349,9 @@ static void Encoder__QueueInit(Encoder* Encoder)
 	Encoder->QueueHead = 0;
 	Encoder->QueueTail = 0;
 	Encoder->QueueCount = 0;
+	Encoder->AudioQueueHead = 0;
+	Encoder->AudioQueueTail = 0;
+	Encoder->AudioQueueCount = 0;
 	InterlockedExchange(&Encoder->QueueAccepting, 0);
 	InterlockedExchange(&Encoder->DrainRequested, 0);
 	InterlockedExchange(&Encoder->FinalizeOk, 0);
@@ -1975,25 +2016,37 @@ static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
 		for (;;)
 		{
 			EncoderWorkItem Item;
-			if (!Encoder__Dequeue(Encoder, &Item))
+			BOOL DidWork = FALSE;
+
+			// Video first. A congested audio queue must never stop the picture.
+			if (Encoder__DequeueVideo(Encoder, &Item))
+			{
+				Encoder__ProcessItem(Encoder, &Item);
+				atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
+				DidWork = TRUE;
+			}
+
+			if (Encoder__DequeueAudio(Encoder, &Item))
+			{
+				if (InterlockedCompareExchange(&Encoder->DrainRequested, 0, 0))
+				{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+					DroppedAtStop++;
+#endif
+					free(Item.AudioData);
+				}
+				else
+				{
+					Encoder__ProcessItem(Encoder, &Item);
+				}
+				atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
+				DidWork = TRUE;
+			}
+
+			if (!DidWork)
 			{
 				break;
 			}
-			// At stop, queued audio is a tail we are choosing to lose: draining
-			// it block by block can take far longer than the join budget and
-			// would starve the final video frames. Drop it and finalize.
-			if (InterlockedCompareExchange(&Encoder->DrainRequested, 0, 0) &&
-				(Item.Kind == ENCODER_WORK_AUDIO_SYSTEM || Item.Kind == ENCODER_WORK_AUDIO_MIC))
-			{
-#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
-				DroppedAtStop++;
-#endif
-				free(Item.AudioData);
-				atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
-				continue;
-			}
-			Encoder__ProcessItem(Encoder, &Item);
-			atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
 		}
 
 		if (InterlockedCompareExchange(&Encoder->DrainRequested, 0, 0) && Encoder__QueueDepth(Encoder) == 0)
