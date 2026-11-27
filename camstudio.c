@@ -527,6 +527,12 @@ cleanup:
 
 static void AddTrayIcon(HWND Window)
 {
+	// A CLI one-shot is headless: no tray icon, so it cannot be confused with
+	// the interactive app or leave a stale icon behind (B14).
+	if (gCliOneShot)
+	{
+		return;
+	}
 	NOTIFYICONDATAW Data =
 	{
 		.cbSize = sizeof(Data),
@@ -4134,6 +4140,35 @@ static void AppendRecoveryLog(LPCWSTR Folder, LPCWSTR Text)
 	CloseHandle(File);
 }
 
+static BOOL IsRecordingFileActive(LPCWSTR Path)
+{
+	// A live recording is held open by the encoder (possibly in another
+	// CamStudio instance). Never rename it. Exclusive access is the strongest
+	// test; the recent-write check also covers writers that allow sharing.
+	HANDLE File = CreateFileW(Path, GENERIC_READ | GENERIC_WRITE, 0, NULL,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		return TRUE;
+	}
+	CloseHandle(File);
+
+	WIN32_FILE_ATTRIBUTE_DATA Attributes;
+	if (GetFileAttributesExW(Path, GetFileExInfoStandard, &Attributes))
+	{
+		FILETIME Now;
+		GetSystemTimeAsFileTime(&Now);
+		ULARGE_INTEGER NowValue = { .LowPart = Now.dwLowDateTime, .HighPart = Now.dwHighDateTime };
+		ULARGE_INTEGER WriteValue = { .LowPart = Attributes.ftLastWriteTime.dwLowDateTime, .HighPart = Attributes.ftLastWriteTime.dwHighDateTime };
+		if (NowValue.QuadPart > WriteValue.QuadPart &&
+			NowValue.QuadPart - WriteValue.QuadPart < 10ULL * 10000000ULL)
+		{
+			return TRUE;
+		}
+	}
+	return FALSE;
+}
+
 static void RecoverStaleRecordings(void)
 {
 	WCHAR Folder[MAX_PATH];
@@ -4163,6 +4198,7 @@ static void RecoverStaleRecordings(void)
 	int RecoveredTotal = 0;
 	int Unrecoverable = 0;
 	int Failed = 0;
+	int Active = 0;
 
 	do
 	{
@@ -4179,6 +4215,14 @@ static void RecoverStaleRecordings(void)
 		}
 		StrCpyW(Source, Folder);
 		PathAppendW(Source, Data.cFileName);
+
+		if (IsRecordingFileActive(Source))
+		{
+			// Another instance is recording this file right now (or it was
+			// written seconds ago). Renaming it would corrupt a live recording.
+			Active++;
+			continue;
+		}
 
 		if ((Data.nFileSizeHigh == 0 && Data.nFileSizeLow < 1024) || !IsFragmentedMp4File(Source))
 		{
@@ -4231,7 +4275,7 @@ static void RecoverStaleRecordings(void)
 	} while (FindNextFileW(Find, &Data));
 	FindClose(Find);
 
-	if (RecoveredTotal == 0 && Unrecoverable == 0 && Failed == 0)
+	if (RecoveredTotal == 0 && Unrecoverable == 0 && Failed == 0 && Active == 0)
 	{
 		return;
 	}
@@ -4255,6 +4299,11 @@ static void RecoverStaleRecordings(void)
 	if (Failed != 0)
 	{
 		StrFormat(Line, L"%d file(s) could not be renamed and were left untouched.", Failed);
+		AppendRecoveryLog(Folder, Line);
+	}
+	if (Active != 0)
+	{
+		StrFormat(Line, L"%d unfinished file(s) are still in use and were left alone.", Active);
 		AppendRecoveryLog(Folder, Line);
 	}
 
@@ -4310,14 +4359,17 @@ void WinMainCRTStartup()
 		.cbSize = sizeof(WindowClass),
 		.lpfnWndProc = WindowProc,
 		.hInstance = GetModuleHandleW(NULL),
-		.lpszClassName = L"camstudio_window_class",
+		.lpszClassName = gCliOneShot ? L"camstudio_cli_window_class" : L"camstudio_window_class",
 	};
 
-	HWND Existing = FindWindowW(WindowClass.lpszClassName, NULL);
-	if (Existing)
+	if (!gCliOneShot)
 	{
-		PostMessageW(Existing, WM_CAMSTUDIO_ALREADY_RUNNING, 0, 0);
-		ExitProcess(gCliOneShot ? 2 : 0);
+		HWND Existing = FindWindowW(WindowClass.lpszClassName, NULL);
+		if (Existing)
+		{
+			PostMessageW(Existing, WM_CAMSTUDIO_ALREADY_RUNNING, 0, 0);
+			ExitProcess(0);
+		}
 	}
 
 	if (!ScreenCapture_IsSupported())
