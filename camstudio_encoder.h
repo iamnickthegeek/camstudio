@@ -18,7 +18,7 @@
 #define ENCODER_AUDIO_BUFFER_COUNT 16
 #define ENCODER_VIDEO_MAX_DUPLICATE_FILL_PER_UPDATE 16
 #define ENCODER_VIDEO_MAX_TIMESTAMP_STEP_FRAMES 4
-#define ENCODER_AUDIO_BACKPRESSURE_RETRY_LIMIT 8
+#define ENCODER_AUDIO_BACKPRESSURE_RETRY_LIMIT 2
 #define ENCODER_AUDIO_RETRY_WAIT_MS 25
 #define ENCODER_AUDIO_DRAIN_WAIT_MS 250
 
@@ -1964,6 +1964,10 @@ static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
 	}
 #endif
 
+	BOOL Finalized = FALSE;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	unsigned long DroppedAtStop = 0;
+#endif
 	for (;;)
 	{
 		WaitForSingleObject(Encoder->WorkerEvent, INFINITE);
@@ -1975,6 +1979,19 @@ static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
 			{
 				break;
 			}
+			// At stop, queued audio is a tail we are choosing to lose: draining
+			// it block by block can take far longer than the join budget and
+			// would starve the final video frames. Drop it and finalize.
+			if (InterlockedCompareExchange(&Encoder->DrainRequested, 0, 0) &&
+				(Item.Kind == ENCODER_WORK_AUDIO_SYSTEM || Item.Kind == ENCODER_WORK_AUDIO_MIC))
+			{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+				DroppedAtStop++;
+#endif
+				free(Item.AudioData);
+				atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
+				continue;
+			}
 			Encoder__ProcessItem(Encoder, &Item);
 			atomic_store_explicit(&Encoder->WorkerProgressTick, Encoder__Now(), memory_order_relaxed);
 		}
@@ -1985,7 +2002,16 @@ static DWORD WINAPI Encoder__WorkerProc(LPVOID Arg)
 		}
 	}
 
-	BOOL Finalized = Encoder__Finalize(Encoder);
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	if (DroppedAtStop != 0)
+	{
+		WCHAR Text[96];
+		StrFormat(Text, L"stop.audio_dropped_to_finalize=%lu", DroppedAtStop);
+		AppendStopTrace(Text);
+	}
+#endif
+
+	Finalized = Encoder__Finalize(Encoder);
 	InterlockedExchange(&Encoder->FinalizeOk, Finalized ? 1 : 0);
 	InterlockedExchange(&Encoder->WorkerExited, 1);
 	if (SUCCEEDED(ComResult))

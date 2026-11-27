@@ -2066,7 +2066,7 @@ void Config_Defaults(Config* C)
 		.HardwarePreferIntegrated = FALSE,
 		// output
 		.OpenFolder = TRUE,
-		.FragmentedOutput = FALSE,
+		.FragmentedOutput = TRUE,
 		.EnableLimitLength = FALSE,
 		.EnableLimitSize = FALSE,
 		.EnableDiskGuard = TRUE,
@@ -2211,6 +2211,18 @@ void Config_Load(Config* C, LPCWSTR FileName)
 	if (OutputFolder[0]) StrCpyW(C->OutputFolder, OutputFolder);
 	Config__GetBool(FileName, L"OpenFolder", &C->OpenFolder);
 	Config__GetBool(FileName, L"FragmentedOutput", &C->FragmentedOutput);
+	{
+		// 3.2.4 made crash-safe fragmented output the default. INIs written
+		// before this marker existed have no record of a deliberate choice, so
+		// migrate them once; after the first settings save the marker exists
+		// and the user's choice is respected.
+		BOOL FragmentedSet = FALSE;
+		Config__GetBool(FileName, L"FragmentedOutputSet", &FragmentedSet);
+		if (!FragmentedSet)
+		{
+			C->FragmentedOutput = TRUE;
+		}
+	}
 	Config__GetBool(FileName, L"EnableLimitLength", &C->EnableLimitLength);
 	Config__GetBool(FileName, L"EnableLimitSize", &C->EnableLimitSize);
 	Config__GetBool(FileName, L"EnableDiskGuard", &C->EnableDiskGuard);
@@ -2286,6 +2298,7 @@ void Config_Save(Config* C, LPCWSTR FileName)
 	WritePrivateProfileStringW(INI_SECTION, L"OutputFolder", C->OutputFolder, FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"OpenFolder", C->OpenFolder ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"FragmentedOutput", C->FragmentedOutput ? L"1" : L"0", FileName);
+	WritePrivateProfileStringW(INI_SECTION, L"FragmentedOutputSet", L"1", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"EnableLimitLength", C->EnableLimitLength ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"EnableLimitSize", C->EnableLimitSize ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"EnableDiskGuard", C->EnableDiskGuard ? L"1" : L"0", FileName);

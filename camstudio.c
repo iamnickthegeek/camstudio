@@ -1850,6 +1850,13 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	ID3D11Device_Release(Device);
 }
 
+static BOOL OutputUsesFragmentedContainer(void)
+{
+	// Matches the container selection in Encoder_Start: only H.264 supports
+	// MFTranscodeContainerType_FMPEG4 in this build.
+	return gConfig.FragmentedOutput && gConfig.VideoCodec == CONFIG_VIDEO_H264;
+}
+
 static void StopRecording(void)
 {
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
@@ -2017,13 +2024,27 @@ static void StopRecording(void)
 			if (!gCliOneShot)
 			{
 				WCHAR Text[1024];
-				StrFormat(Text,
-					L"CamStudio's encoder stopped responding and the recording could not be finished.\n\n"
-					L"The unfinished file has been kept here:\n\n%ls\n\n"
-					L"It will not play until it is repaired. CamStudio will now close; "
-					L"please start it again before recording.",
-					gRecordingTempPath);
-				MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
+				if (OutputUsesFragmentedContainer())
+				{
+					StrFormat(Text,
+						L"CamStudio's encoder stopped responding, so the recording was ended early.\n\n"
+						L"The file was written in a crash-safe format, so it plays up to the point where it stopped. "
+						L"It has been kept here:\n\n%ls\n\n"
+						L"CamStudio will now close; please start it again before recording.",
+						gRecordingTempPath);
+				}
+				else
+				{
+					StrFormat(Text,
+						L"CamStudio's encoder stopped responding and the recording could not be finished.\n\n"
+						L"The unfinished file has been kept here:\n\n%ls\n\n"
+						L"It will not play until it is repaired. CamStudio will now close; "
+						L"please start it again before recording.",
+						gRecordingTempPath);
+				}
+				MessageBoxW(NULL, Text,
+					OutputUsesFragmentedContainer() ? L"Recording Stopped Early" : L"Recording Not Saved",
+					OutputUsesFragmentedContainer() ? MB_ICONWARNING : MB_ICONERROR);
 			}
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
@@ -2074,7 +2095,9 @@ static void StopRecording(void)
 				gRecordingTempPath,
 				Finalized
 					? L"You can rename this file yourself; it is a complete recording."
-					: L"The file is unfinished and will not play until it is repaired.");
+					: (OutputUsesFragmentedContainer()
+						? L"It plays up to the point where it stopped."
+						: L"The file is unfinished and will not play until it is repaired."));
 			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
@@ -2083,9 +2106,11 @@ static void StopRecording(void)
 			WCHAR Text[1024];
 			StrFormat(Text,
 				L"The recording could not be finished, so the unfinished file has been kept:\n\n%ls\n\n"
-				L"This usually means the disk is full or the output folder is no longer writable. "
-				L"The file will not play until it is repaired.",
-				gRecordingTempPath);
+				L"This usually means the disk is full or the output folder is no longer writable. %ls",
+				gRecordingTempPath,
+				OutputUsesFragmentedContainer()
+					? L"It plays up to the point where it stopped."
+					: L"The file will not play until it is repaired.");
 			MessageBoxW(NULL, Text, L"Recording Not Saved", MB_ICONERROR);
 			StrCpyW(gRecordingPath, gRecordingTempPath);
 		}
@@ -3773,6 +3798,292 @@ static BOOL ParseCommandLineOptions(void)
 	return TRUE;
 }
 
+// --- crash-safe output recovery ---------------------------------------------
+//
+// 3.2.4 writes H.264 recordings as fragmented MP4. A fragmented file is
+// playable up to its last complete fragment even when finalize never ran, so a
+// crash, a Task Manager kill or a logoff no longer costs the whole recording.
+// The only step missing is the rename from *.tmp.mp4 to *.mp4; do that at
+// startup and tell the user which files were recovered.
+
+#define RECOVERY_LOG_NAME L"RECOVERED-RECORDINGS.txt"
+#define RECOVERY_MAX_REPORT 12
+
+// Structural check only: ftyp followed by at least one moof in the first
+// 64 KB. No decoding, no dependency on the file being finalized.
+static BOOL IsFragmentedMp4File(LPCWSTR Path)
+{
+	HANDLE File = CreateFileW(Path, GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		return FALSE;
+	}
+
+	LARGE_INTEGER Size;
+	if (!GetFileSizeEx(File, &Size) || Size.QuadPart < 1024)
+	{
+		CloseHandle(File);
+		return FALSE;
+	}
+
+	BYTE Buffer[65536];
+	DWORD Read = 0;
+	BOOL Ok = ReadFile(File, Buffer, sizeof(Buffer), &Read, NULL);
+	CloseHandle(File);
+	if (!Ok || Read < 16)
+	{
+		return FALSE;
+	}
+
+	BOOL HaveFtyp = FALSE;
+	UINT64 Offset = 0;
+	while (Offset + 8 <= Read)
+	{
+		UINT64 BoxSize = ((UINT64)Buffer[Offset] << 24) | ((UINT64)Buffer[Offset + 1] << 16) |
+			((UINT64)Buffer[Offset + 2] << 8) | (UINT64)Buffer[Offset + 3];
+		const BYTE* Type = Buffer + Offset + 4;
+		UINT64 Header = 8;
+		if (BoxSize == 1)
+		{
+			if (Offset + 16 > Read)
+			{
+				break;
+			}
+			BoxSize = 0;
+			for (int Index = 0; Index < 8; Index++)
+			{
+				BoxSize = (BoxSize << 8) | Buffer[Offset + 8 + Index];
+			}
+			Header = 16;
+		}
+		else if (BoxSize == 0)
+		{
+			BoxSize = (UINT64)Read - Offset;
+		}
+		if (BoxSize < Header)
+		{
+			break;
+		}
+		if (memcmp(Type, "ftyp", 4) == 0)
+		{
+			HaveFtyp = TRUE;
+		}
+		else if (memcmp(Type, "moof", 4) == 0)
+		{
+			return HaveFtyp;
+		}
+		Offset += BoxSize;
+	}
+	return FALSE;
+}
+
+static void AppendRecoveryLog(LPCWSTR Folder, LPCWSTR Text)
+{
+	WCHAR Path[MAX_PATH];
+	if (lstrlenW(Folder) + lstrlenW(RECOVERY_LOG_NAME) + 2 >= _countof(Path))
+	{
+		return;
+	}
+	StrCpyW(Path, Folder);
+	PathAppendW(Path, RECOVERY_LOG_NAME);
+
+	HANDLE File = CreateFileW(Path, FILE_APPEND_DATA,
+		FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		return;
+	}
+
+	LARGE_INTEGER Size = { 0 };
+	GetFileSizeEx(File, &Size);
+
+	DWORD Written = 0;
+	if (Size.QuadPart == 0)
+	{
+		static const char Header[] =
+			"CamStudio recovered recordings\r\n"
+			"This file lists recordings that were still unfinished when CamStudio last closed.\r\n"
+			"They have been renamed so they can be played; nothing was deleted.\r\n\r\n";
+		WriteFile(File, Header, (DWORD)(sizeof(Header) - 1), &Written, NULL);
+	}
+
+	SYSTEMTIME Time;
+	GetLocalTime(&Time);
+	WCHAR Line[1024];
+	StrFormat(Line, L"%04u-%02u-%02u %02u:%02u:%02u  %ls\r\n",
+		Time.wYear, Time.wMonth, Time.wDay, Time.wHour, Time.wMinute, Time.wSecond, Text);
+
+	char Utf8[2048];
+	int Utf8Len = WideCharToMultiByte(CP_UTF8, 0, Line, -1, Utf8, sizeof(Utf8), NULL, NULL);
+	if (Utf8Len > 1)
+	{
+		WriteFile(File, Utf8, (DWORD)(Utf8Len - 1), &Written, NULL);
+	}
+	CloseHandle(File);
+}
+
+static void RecoverStaleRecordings(void)
+{
+	WCHAR Folder[MAX_PATH];
+	StrCpyNW(Folder, gConfig.OutputFolder, _countof(Folder));
+	if (Folder[0] == 0 || !PathIsDirectoryW(Folder))
+	{
+		return;
+	}
+
+	WCHAR Pattern[MAX_PATH];
+	if (lstrlenW(Folder) + 12 >= _countof(Pattern))
+	{
+		return;
+	}
+	StrCpyW(Pattern, Folder);
+	PathAppendW(Pattern, L"*.tmp.mp4");
+
+	WIN32_FIND_DATAW Data;
+	HANDLE Find = FindFirstFileW(Pattern, &Data);
+	if (Find == INVALID_HANDLE_VALUE)
+	{
+		return;
+	}
+
+	WCHAR Recovered[RECOVERY_MAX_REPORT][MAX_PATH];
+	int RecoveredListed = 0;
+	int RecoveredTotal = 0;
+	int Unrecoverable = 0;
+	int Failed = 0;
+
+	do
+	{
+		if (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		{
+			continue;
+		}
+
+		WCHAR Source[MAX_PATH];
+		if (lstrlenW(Folder) + lstrlenW(Data.cFileName) + 2 >= _countof(Source))
+		{
+			Failed++;
+			continue;
+		}
+		StrCpyW(Source, Folder);
+		PathAppendW(Source, Data.cFileName);
+
+		if ((Data.nFileSizeHigh == 0 && Data.nFileSizeLow < 1024) || !IsFragmentedMp4File(Source))
+		{
+			Unrecoverable++;
+			continue;
+		}
+
+		// Drop the ".tmp.mp4" suffix and find a free ".mp4" name.
+		WCHAR Base[MAX_PATH];
+		StrCpyNW(Base, Source, _countof(Base));
+		int Length = lstrlenW(Base);
+		if (Length < 8)
+		{
+			Unrecoverable++;
+			continue;
+		}
+		Base[Length - 8] = 0;
+
+		WCHAR Target[MAX_PATH];
+		Target[0] = 0;
+		for (int Index = 0; Index < 100; Index++)
+		{
+			if (Index == 0)
+			{
+				StrFormat(Target, L"%ls.mp4", Base);
+			}
+			else
+			{
+				StrFormat(Target, L"%ls-recovered-%d.mp4", Base, Index);
+			}
+			if (!PathFileExistsW(Target))
+			{
+				break;
+			}
+			Target[0] = 0;
+		}
+
+		if (Target[0] == 0 || !MoveFileExW(Source, Target, MOVEFILE_COPY_ALLOWED))
+		{
+			Failed++;
+			continue;
+		}
+
+		RecoveredTotal++;
+		if (RecoveredListed < RECOVERY_MAX_REPORT)
+		{
+			StrCpyNW(Recovered[RecoveredListed], Target, MAX_PATH);
+			RecoveredListed++;
+		}
+	} while (FindNextFileW(Find, &Data));
+	FindClose(Find);
+
+	if (RecoveredTotal == 0 && Unrecoverable == 0 && Failed == 0)
+	{
+		return;
+	}
+
+	WCHAR Line[1024];
+	for (int Index = 0; Index < RecoveredListed; Index++)
+	{
+		StrFormat(Line, L"recovered  %ls", Recovered[Index]);
+		AppendRecoveryLog(Folder, Line);
+	}
+	if (RecoveredTotal > RecoveredListed)
+	{
+		StrFormat(Line, L"recovered  (%d more files)", RecoveredTotal - RecoveredListed);
+		AppendRecoveryLog(Folder, Line);
+	}
+	if (Unrecoverable != 0)
+	{
+		StrFormat(Line, L"%d unfinished file(s) were left untouched because they are not in the crash-safe format.", Unrecoverable);
+		AppendRecoveryLog(Folder, Line);
+	}
+	if (Failed != 0)
+	{
+		StrFormat(Line, L"%d file(s) could not be renamed and were left untouched.", Failed);
+		AppendRecoveryLog(Folder, Line);
+	}
+
+	// The log is always written. The dialog is for interactive launches only:
+	// a CLI one-shot must never wait for a click.
+	if (gCliOneShot || RecoveredTotal == 0)
+	{
+		return;
+	}
+
+	WCHAR Text[4096];
+	StrFormat(Text, L"CamStudio recovered %d unfinished recording(s). They were renamed so they can be played:\n\n", RecoveredTotal);
+	for (int Index = 0; Index < RecoveredListed; Index++)
+	{
+		if (lstrlenW(Text) + lstrlenW(Recovered[Index]) + 8 >= _countof(Text))
+		{
+			break;
+		}
+		lstrcatW(Text, L"  ");
+		lstrcatW(Text, Recovered[Index]);
+		lstrcatW(Text, L"\n");
+	}
+	if (RecoveredTotal > RecoveredListed && lstrlenW(Text) + 80 < _countof(Text))
+	{
+		WCHAR More[128];
+		StrFormat(More, L"  ...and %d more\n", RecoveredTotal - RecoveredListed);
+		lstrcatW(Text, More);
+	}
+	if (lstrlenW(Text) + 160 < _countof(Text))
+	{
+		WCHAR Tail[256];
+		StrFormat(Tail, L"\nFolder: %ls\n\n", Folder);
+		lstrcatW(Text, Tail);
+		StrCpyW(Text + lstrlenW(Text), L"The same list is in RECOVERED-RECORDINGS.txt in that folder.");
+	}
+	MessageBoxW(NULL, Text, L"Recovered Recordings", MB_ICONINFORMATION | MB_SETFOREGROUND);
+}
+
 #ifndef NDEBUG
 int WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR cmdline, int cmdshow)
 #else
@@ -3847,6 +4158,7 @@ void WinMainCRTStartup()
 			gConfig.LimitLength = gCliDurationSec;
 		}
 	}
+	RecoverStaleRecordings();
 	ScreenCapture_Create(&gCapture, &OnCaptureFrame, true);
 	Encoder_Init(&gEncoder);
 
