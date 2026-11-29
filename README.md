@@ -11,6 +11,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - Supported platforms: Windows 10 version 1903 or later, and Windows 11
 - Architecture: 64-bit
 - Website: https://camstudio.org
+- Usability plan: [ROADMAP.md](ROADMAP.md)
 
 ## Current Features
 
