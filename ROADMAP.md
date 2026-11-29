@@ -29,7 +29,7 @@ criteria stay here.
   machine and, where available, one lower-end machine; if it is not available,
   the gap is stated in the release notes.
 - Items may move between releases. The order of the themes should not.
-- If a decision is not listed under "Open decisions", it is not settled.
+- If a decision is not listed under "Decisions", it is not settled.
 
 ## Non-goals for this roadmap
 
@@ -39,7 +39,8 @@ criteria stay here.
 - A full non-linear video editor.
 - Webcam picture-in-picture (revisit after 3.6).
 - A standalone dark-mode project (handle through high contrast if needed).
-- A settings-dialog redesign unless it is promoted from "Open decisions".
+- A settings-dialog redesign. Extend the current dialog for 3.4-3.7; a
+  tabbed redesign is a separate future project.
 
 ## Principles
 
@@ -96,9 +97,9 @@ VM is available.
 | ID | Feature | Priority | Risk | Notes |
 |---|---|---|---|---|
 | C1 | Pre-flight check panel | Must | Low | Target preview, audio meters, disk and time estimate, encoder, 5-second test |
-| C2 | Recording HUD | Must | Low | Time, pause, levels, disk, stop/pause; excluded from capture |
+| C2 | Recording HUD | Must | Low | Recording only; time, pause, levels, disk, stop/pause; excluded from capture |
 | C3 | Post-recording summary | Must | Low | Duration, resolution, fps, audio, drops, size, next actions |
-| C4 | JSON manifest and SHA-256 | Must | Low | Stable schema beside the MP4; foundation for future work |
+| C4 | JSON manifest and SHA-256 | Must | Low | Always written; stable schema beside the MP4 |
 | C5 | Local crash-report bundle | Should | Low | Opt-in folder; no upload; no recording content |
 | C6 | Disk guard and low-space warnings | Must | Low | Pre-flight refusal, in-recording warning, clean stop |
 | C7 | Tray health tooltip | Could | Low | Ready, recording, paused, problem |
@@ -122,6 +123,7 @@ Risk is delivery risk, not user risk.
 **C2 - Recording HUD**
 
 - Visible on the recorded monitor within 1 second of the recording starting.
+- Only visible while recording; no idle HUD.
 - Never appears in the output. Use display-affinity exclusion, not a crop.
 - Shows elapsed time, paused state, microphone and system levels, and free
   space.
@@ -140,6 +142,7 @@ Risk is delivery risk, not user risk.
 
 **C4 - JSON manifest**
 
+- Always written; no opt-in.
 - Valid JSON with a schema version and stable field names.
 - Contains output path, SHA-256, start and end timestamps, duration, the
   settings that were actually used, and the result.
@@ -208,6 +211,12 @@ The second recording takes one click, not five.
 
 R1 sits on top of the existing Performance/Balanced/Quality presets. It does
 not replace them.
+
+### Settings approach
+
+Extend the current Settings dialog in place for 3.4-3.7. New controls must meet
+the 3.7 DPI and keyboard criteria. Do not redesign the dialog in this roadmap;
+a tabbed layout is a separate future project.
 
 ### Acceptance criteria
 
@@ -302,11 +311,11 @@ The saved file is usable without opening another application.
 
 | ID | Feature | Priority | Risk | Notes |
 |---|---|---|---|---|
-| P1 | Trim start and end | Must | Medium | Preview; fast keyframe mode; accurate re-encode mode |
+| P1 | Trim start and end | Must | Medium | Preview; fast keyframe default; accurate re-encode opt-in |
 | P2 | Cut segments | Should | Medium | Remove a mistake in the middle |
 | P3 | Export selection or short clip | Should | Low | MP4 first; GIF optional |
 | P4 | Cursor highlight and click pulse | Should | Medium | Visible ring and click feedback |
-| P5 | Manual blur or mask regions | Should | Medium | Draw, preview, apply; user-verified |
+| P5 | Manual blur or mask regions | Should | Medium | Post-record; draw, preview, apply; user-verified |
 | P6 | Watermark or logo overlay | Could | Low | Text or image; position and opacity |
 | P7 | Audio balance controls | Could | Low | Microphone and system gain in the HUD |
 
@@ -317,6 +326,7 @@ P1 is the foundation for P2 and P3. Do not build three separate export paths.
 **P1 - Trim start and end**
 
 - Preview shows the in and out points.
+- Fast keyframe mode is the default; accurate re-encode is opt-in.
 - Fast mode cuts at the nearest keyframe and states the maximum offset.
 - Accurate mode re-encodes and states the expected time.
 - The original is preserved by default; overwrite requires confirmation.
@@ -345,6 +355,7 @@ P1 is the foundation for P2 and P3. Do not build three separate export paths.
 
 **P5 - Manual blur**
 
+- Post-record only; no live blur in this release.
 - Draw, move and resize one or more regions.
 - Preview shows exactly what will be saved.
 - Applied before encode or on export, not as a cosmetic overlay that can be
@@ -559,21 +570,27 @@ They are not a substitute for the task tests.
 - R6 (chapters) before any future chapter or transcript search work.
 - C3 (summary) is the natural home for the Trim action in 3.6.
 
-## Open decisions
+## Decisions
 
-1. Trim default: fast keyframe cut, or accurate re-encode?
-2. HUD: always visible while recording, or only when the tray app is hidden?
-3. Presets: per-user, per-machine, or stored in the portable INI?
-4. Settings dialog: extend the current dialog, or redesign it in 3.5?
-5. Manifest: always written, or opt-in? (Recommendation: always; it is tiny.)
-6. Crash bundle: folder or zip? (Recommendation: folder first; zip only if a
+### Resolved
+
+| Decision | Resolution |
+|---|---|
+| Trim default | Fast keyframe cut is the default. Accurate re-encode is opt-in. |
+| HUD | Visible only while recording, on the recorded monitor. It can be hidden. |
+| Manifest | Always written. It is small and is the foundation for later work. |
+| Settings dialog | Extend the current dialog for 3.4-3.7. A tabbed redesign is a separate future project, not part of this roadmap. |
+| Blur | Post-record only in this release. No live blur. |
+
+### Still open
+
+1. Presets: per-user, per-machine, or stored in the portable INI?
+2. Crash bundle: folder or zip? (Recommendation: folder first; zip only if a
    small built-in compressor is acceptable.)
-7. Blur: post-record only, or live? (Recommendation: post-record first; safer
-   and no capture cost.)
-8. Cursor highlight: live or post? (Recommendation: live, measured.)
-9. Screenshot: PNG only, or PNG and JPG?
-10. Localisation: which languages, and is string externalisation funded in 3.7
-    or later?
+3. Cursor highlight: live or post? (Recommendation: live, measured.)
+4. Screenshot: PNG only, or PNG and JPG?
+5. Localisation: which languages, and is string externalisation funded in 3.7
+   or later?
 
 ## Public summary for the website
 
@@ -597,3 +614,5 @@ telemetry, and the portable single exe stays.
 - 29 November 2026: first draft, for review before implementation.
 - 29 November 2026: removed per-feature effort estimates and release windows;
   releases are now gated by exit criteria.
+- 29 November 2026: resolved the five blocking decisions; the Settings dialog
+  is extended, not redesigned, in this roadmap.
