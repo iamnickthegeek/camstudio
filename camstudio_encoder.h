@@ -198,6 +198,12 @@ typedef struct
 }
 EncoderConfig;
 
+// The one output-size calculation used by both Encoder_Start and the
+// pre-flight panel. It never upscales beyond the input and rounds the output
+// dimensions up to even pixels, exactly as the encoder does.
+static void Encoder_ComputeOutputSize(DWORD InputWidth, DWORD InputHeight,
+	DWORD MaxWidth, DWORD MaxHeight, DWORD* OutputWidth, DWORD* OutputHeight);
+
 static void Encoder_Init(Encoder* Encoder);
 static BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config);
 static BOOL Encoder_Stop(Encoder* Encoder);
@@ -695,6 +701,80 @@ void Encoder_Init(Encoder* Encoder)
 	Encoder->StopTimedOut = FALSE;
 }
 
+void Encoder_ComputeOutputSize(DWORD InputWidth, DWORD InputHeight,
+	DWORD MaxWidth, DWORD MaxHeight, DWORD* OutputWidth, DWORD* OutputHeight)
+{
+	DWORD W = InputWidth;
+	DWORD H = InputHeight;
+	DWORD OW = MaxWidth;
+	DWORD OH = MaxHeight;
+
+	if (OW != 0 && OH == 0)
+	{
+		// limit max width
+		if (OW < W)
+		{
+			OH = H * OW / W;
+		}
+		else
+		{
+			OW = W;
+			OH = H;
+		}
+	}
+	else if (OW == 0 && OH != 0)
+	{
+		// limit max height
+		if (OH < H)
+		{
+			OW = W * OH / H;
+		}
+		else
+		{
+			OW = W;
+			OH = H;
+		}
+	}
+	else if (OW != 0 && OH != 0)
+	{
+		// limit max width and max height
+		if (OW * H < OH * W)
+		{
+			if (OW < W)
+			{
+				OH = H * OW / W;
+			}
+			else
+			{
+				OW = W;
+				OH = H;
+			}
+		}
+		else
+		{
+			if (OH < H)
+			{
+				OW = W * OH / H;
+			}
+			else
+			{
+				OW = W;
+				OH = H;
+			}
+		}
+	}
+	else
+	{
+		// use original size
+		OW = W;
+		OH = H;
+	}
+
+	// must be multiple of 2, round upwards
+	*OutputWidth = (OW + 1) & ~1;
+	*OutputHeight = (OH + 1) & ~1;
+}
+
 BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config)
 {
 	if (Encoder->Abandoned || Encoder->WorkerThread != NULL)
@@ -714,75 +794,15 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 	DWORD InputWidth = Config->Width;
 	DWORD InputHeight = Config->Height;
-	DWORD OutputWidth = Config->Config->VideoMaxWidth;
-	DWORD OutputHeight = Config->Config->VideoMaxHeight;
-
-	if (OutputWidth != 0 && OutputHeight == 0)
-	{
-		// limit max width
-		if (OutputWidth < InputWidth)
-		{
-			OutputHeight = InputHeight * OutputWidth / InputWidth;
-		}
-		else
-		{
-			OutputWidth = InputWidth;
-			OutputHeight = InputHeight;
-		}
-	}
-	else if (OutputWidth == 0 && OutputHeight != 0)
-	{
-		// limit max height
-		if (OutputHeight < InputHeight)
-		{
-			OutputWidth = InputWidth * OutputHeight / InputHeight;
-		}
-		else
-		{
-			OutputWidth = InputWidth;
-			OutputHeight = InputHeight;
-		}
-	}
-	else if (OutputWidth != 0 && OutputHeight != 0)
-	{
-		// limit max width and max height
-		if (OutputWidth * InputHeight < OutputHeight * InputWidth)
-		{
-			if (OutputWidth < InputWidth)
-			{
-				OutputHeight = InputHeight * OutputWidth / InputWidth;
-			}
-			else
-			{
-				OutputWidth = InputWidth;
-				OutputHeight = InputHeight;
-			}
-		}
-		else
-		{
-			if (OutputHeight < InputHeight)
-			{
-				OutputWidth = InputWidth * OutputHeight / InputHeight;
-			}
-			else
-			{
-				OutputWidth = InputWidth;
-				OutputHeight = InputHeight;
-			}
-		}
-	}
-	else
-	{
-		// use original size
-		OutputWidth = InputWidth;
-		OutputHeight = InputHeight;
-	}
+	DWORD OutputWidth;
+	DWORD OutputHeight;
+	Encoder_ComputeOutputSize(InputWidth, InputHeight,
+		Config->Config->VideoMaxWidth, Config->Config->VideoMaxHeight,
+		&OutputWidth, &OutputHeight);
 
 	// must be multiple of 2, round upwards
 	InputWidth = (InputWidth + 1) & ~1;
 	InputHeight = (InputHeight + 1) & ~1;
-	OutputWidth = (OutputWidth + 1) & ~1;
-	OutputHeight = (OutputHeight + 1) & ~1;
 
 	BOOL Result = FALSE;
 	IMFSinkWriter* Writer = NULL;
