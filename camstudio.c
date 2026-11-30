@@ -69,6 +69,14 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define CAMSTUDIO_START_DELAY_TIMER      3
 #define CAMSTUDIO_START_DELAY_INTERVAL   1000 // msec
 
+// C6 disk guard. The free-space query runs on its own slow timer, never in the
+// frame path. The warning starts a documented margin above the guard so the
+// user has time to react before recording stops.
+#define CAMSTUDIO_DISK_GUARD_TIMER       4
+#define CAMSTUDIO_DISK_GUARD_INTERVAL    2000 // msec
+#define DISK_WARNING_MIN_MARGIN_MB       512
+#define DISK_WARNING_HYSTERESIS_MB       64
+
 #define CMD_CAMSTUDIO     1
 #define CMD_QUIT     2
 #define CMD_SETTINGS 3
@@ -157,6 +165,10 @@ static EXECUTION_STATE gRecordingState;
 static WCHAR gRecordingPath[MAX_PATH];
 static WCHAR gRecordingTempPath[MAX_PATH];
 static WCHAR gRecordingTracePath[MAX_PATH];
+static WCHAR gDiskGuardFolder[MAX_PATH];
+static BOOL gDiskGuardWarned;
+static BOOL gDiskGuardStopPosted;
+static BOOL gDiskGuardQueryWarned;
 static BYTE* gAudioMixBuffer;
 static UINT32 gAudioMixBufferSize;
 static UINT64 gAudioOutputTime;
@@ -484,6 +496,12 @@ static void UpdateRecordingTrayTitle(void)
 	{
 		UpdateTrayTitle(CAMSTUDIO_TITLE);
 	}
+	else if (gDiskGuardWarned)
+	{
+		UpdateTrayTitle(gRecordingPaused
+			? L"Recording (PAUSED) - low disk space"
+			: L"Recording - low disk space");
+	}
 	else if (gRecordingPaused)
 	{
 		UpdateTrayTitle(L"Recording (PAUSED)");
@@ -805,21 +823,98 @@ static BOOL BuildRecordingPathsFromCliOutput(LPCWSTR OutputPath)
 	return TRUE;
 }
 
-static BOOL HasMinimumDiskSpaceMB(LPCWSTR Folder, DWORD MinFreeMB)
+// Returns the free space available to the current user in Folder. Unlike the
+// old guard helper, a query failure is reported instead of being treated as
+// enough space: a missing or unreadable output folder must not look healthy.
+static BOOL QueryDiskFreeBytes(LPCWSTR Folder, UINT64* FreeBytes, DWORD* Error)
 {
-	if (MinFreeMB == 0)
+	*FreeBytes = 0;
+	if (Error)
 	{
-		return TRUE;
+		*Error = ERROR_SUCCESS;
+	}
+	if (Folder == NULL || Folder[0] == 0)
+	{
+		if (Error)
+		{
+			*Error = ERROR_PATH_NOT_FOUND;
+		}
+		return FALSE;
 	}
 
 	ULARGE_INTEGER FreeBytesAvailable = { 0 };
 	if (!GetDiskFreeSpaceExW(Folder, &FreeBytesAvailable, NULL, NULL))
 	{
-		return TRUE;
+		if (Error)
+		{
+			*Error = GetLastError();
+		}
+		return FALSE;
 	}
 
-	UINT64 MinBytes = (UINT64)MinFreeMB << 20;
-	return FreeBytesAvailable.QuadPart >= MinBytes;
+	*FreeBytes = FreeBytesAvailable.QuadPart;
+	return TRUE;
+}
+
+static UINT64 DiskGuardBytes(void)
+{
+	return (UINT64)gConfig.MinFreeSpaceMB << 20;
+}
+
+// The warning line sits a margin above the guard. 512 MB is enough for the
+// finalize/rename headroom plus a few 2-second checks; for a large configured
+// guard, half the guard keeps the warning proportional.
+static UINT64 DiskWarningBytes(void)
+{
+	UINT64 Guard = DiskGuardBytes();
+	UINT64 Margin = Guard / 2;
+	UINT64 MinMargin = (UINT64)DISK_WARNING_MIN_MARGIN_MB << 20;
+	if (Margin < MinMargin)
+	{
+		Margin = MinMargin;
+	}
+	return Guard + Margin;
+}
+
+static BOOL DiskGuardEnabled(void)
+{
+	return gConfig.EnableDiskGuard && gConfig.MinFreeSpaceMB > 0;
+}
+
+// Human-readable size for the guard messages. Plain MB up to 1 GB, then GB
+// with the exact MB count so the required value is never rounded away.
+static void FormatDiskSpace(UINT64 Bytes, WCHAR* Out, size_t Count)
+{
+	UINT64 MB = Bytes / (1024ull * 1024ull);
+	if (MB >= 1024)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%.1f GB (%llu MB)",
+			(double)Bytes / (1024.0 * 1024.0 * 1024.0), (unsigned long long)MB);
+	}
+	else
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%llu MB", (unsigned long long)MB);
+	}
+}
+
+static void FormatDiskError(DWORD Error, WCHAR* Out, size_t Count)
+{
+	WCHAR Reason[256];
+	Reason[0] = 0;
+	DWORD ReasonLength = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS,
+		NULL, Error, 0, Reason, _countof(Reason), NULL);
+	if (ReasonLength > 0)
+	{
+		while (ReasonLength > 0 && (Reason[ReasonLength - 1] == L'\r' || Reason[ReasonLength - 1] == L'\n'))
+		{
+			Reason[--ReasonLength] = 0;
+		}
+	}
+	else
+	{
+		StrCpyW(Reason, L"Unknown system error");
+	}
+	_snwprintf_s(Out, Count, _TRUNCATE, L"%u (%ls)", Error, Reason);
 }
 
 static UINT64 AdjustRecordingTime(UINT64 Time)
@@ -2843,6 +2938,207 @@ static BOOL Recording__WriteRecoveredManifest(LPCWSTR Path)
 	return Recording__WriteManifest(&Result);
 }
 
+static void StopDiskGuard(void)
+{
+	KillTimer(gWindow, CAMSTUDIO_DISK_GUARD_TIMER);
+	gDiskGuardFolder[0] = 0;
+	gDiskGuardWarned = FALSE;
+	gDiskGuardStopPosted = FALSE;
+	gDiskGuardQueryWarned = FALSE;
+}
+
+static void StartDiskGuard(LPCWSTR Folder)
+{
+	StopDiskGuard();
+	if (!DiskGuardEnabled() || Folder == NULL || Folder[0] == 0)
+	{
+		return;
+	}
+
+	StrCpyNW(gDiskGuardFolder, Folder, _countof(gDiskGuardFolder));
+	if (SetTimer(gWindow, CAMSTUDIO_DISK_GUARD_TIMER, CAMSTUDIO_DISK_GUARD_INTERVAL, NULL) == 0)
+	{
+		// Without the timer the guard cannot warn or stop. Recording continues
+		// and the encoder write-failure path still catches a truly full disk.
+		gDiskGuardFolder[0] = 0;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"disk.timer_failed");
+#endif
+	}
+}
+
+// Stop through the normal path so the file is finalized, renamed, hashed and
+// given a manifest. The guard itself is the finalize headroom.
+static void StopRecordingForDiskGuard(BOOL FolderUnavailable)
+{
+	if (gDiskGuardStopPosted)
+	{
+		return;
+	}
+	gDiskGuardStopPosted = TRUE;
+
+	UINT64 FreeBytes = 0;
+	DWORD Error = ERROR_SUCCESS;
+	WCHAR Text[1024];
+	if (FolderUnavailable)
+	{
+		StrFormat(Text,
+			L"The output folder is no longer available, so recording is stopping now.\n\n"
+			L"Folder: %ls\n\nThe recording will be saved if CamStudio can still write it.",
+			gDiskGuardFolder);
+	}
+	else
+	{
+		WCHAR FreeText[64] = L"unknown";
+		WCHAR GuardText[64];
+		if (QueryDiskFreeBytes(gDiskGuardFolder, &FreeBytes, &Error))
+		{
+			FormatDiskSpace(FreeBytes, FreeText, _countof(FreeText));
+		}
+		FormatDiskSpace(DiskGuardBytes(), GuardText, _countof(GuardText));
+		StrFormat(Text,
+			L"Free disk space has reached the recording guard, so recording is stopping now.\n\n"
+			L"Folder: %ls\nFree space: %ls\nGuard: %ls\n\n"
+			L"Free some space before recording again, or choose another output folder.",
+			gDiskGuardFolder, FreeText, GuardText);
+	}
+
+	if (gCliOneShot)
+	{
+		Recording__WriteCliWarning(Text);
+	}
+	else
+	{
+		ShowNotification(Text, FolderUnavailable ? L"Output folder unavailable" : L"Low disk space", NIIF_WARNING);
+	}
+	// A guard stop is not a normal user stop: scripts get exit code 3. The
+	// interactive app is unaffected (NoteRecordingProblem only sets CLI state).
+	NoteRecordingProblem();
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Line[192];
+		StrFormat(Line, L"%ls guard_mb=%u free_bytes=%llu",
+			FolderUnavailable ? L"disk.folder_unavailable" : L"disk.guard_stop",
+			gConfig.MinFreeSpaceMB, (unsigned long long)FreeBytes);
+		AppendStopTrace(Line);
+	}
+#endif
+	PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+}
+
+static void CheckDiskGuard(void)
+{
+	if (!gRecording || gDiskGuardFolder[0] == 0 || gDiskGuardStopPosted)
+	{
+		return;
+	}
+
+	UINT64 FreeBytes = 0;
+	DWORD Error = ERROR_SUCCESS;
+	if (!QueryDiskFreeBytes(gDiskGuardFolder, &FreeBytes, &Error))
+	{
+		// Report the failure once per failure period instead of retrying
+		// silently. A folder that has disappeared cannot receive the rest of
+		// the recording, so stop cleanly; a transient unreadable query keeps
+		// recording, because the encoder write path is still authoritative.
+		BOOL FolderMissing = !PathIsDirectoryW(gDiskGuardFolder);
+		if (!gDiskGuardQueryWarned)
+		{
+			gDiskGuardQueryWarned = TRUE;
+			WCHAR ErrorText[320];
+			WCHAR Text[1024];
+			FormatDiskError(Error, ErrorText, _countof(ErrorText));
+			StrFormat(Text,
+				L"CamStudio could not check free disk space, so it cannot warn before the disk fills.\n\n"
+				L"Folder: %ls\nError: %ls\n\n%ls",
+				gDiskGuardFolder, ErrorText,
+				FolderMissing
+					? L"The folder is no longer available, so recording is stopping."
+					: L"Recording continues; a failed file write will still stop it.");
+			if (gCliOneShot)
+			{
+				Recording__WriteCliWarning(Text);
+			}
+			else
+			{
+				ShowNotification(Text, L"Disk space check failed", NIIF_WARNING);
+			}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+			{
+				WCHAR Line[192];
+				StrFormat(Line, L"disk.query_failed error=%u missing=%d", Error, FolderMissing ? 1 : 0);
+				AppendStopTrace(Line);
+			}
+#endif
+		}
+		if (FolderMissing)
+		{
+			StopRecordingForDiskGuard(TRUE);
+		}
+		return;
+	}
+	if (gDiskGuardQueryWarned)
+	{
+		gDiskGuardQueryWarned = FALSE;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"disk.query_recovered");
+#endif
+	}
+
+	UINT64 GuardBytes = DiskGuardBytes();
+	UINT64 WarnBytes = DiskWarningBytes();
+	UINT64 HysteresisBytes = (UINT64)DISK_WARNING_HYSTERESIS_MB << 20;
+
+	if (FreeBytes <= GuardBytes)
+	{
+		gDiskGuardWarned = TRUE;
+		StopRecordingForDiskGuard(FALSE);
+		return;
+	}
+
+	if (!gDiskGuardWarned && FreeBytes <= WarnBytes)
+	{
+		gDiskGuardWarned = TRUE;
+		WCHAR FreeText[64];
+		WCHAR GuardText[64];
+		WCHAR Text[1024];
+		FormatDiskSpace(FreeBytes, FreeText, _countof(FreeText));
+		FormatDiskSpace(GuardBytes, GuardText, _countof(GuardText));
+		StrFormat(Text,
+			L"Low disk space: %ls free in %ls.\n\n"
+			L"Recording will stop automatically at %ls. Free some space, or stop and choose another output folder.",
+			FreeText, gDiskGuardFolder, GuardText);
+		if (gCliOneShot)
+		{
+			Recording__WriteCliWarning(Text);
+		}
+		else
+		{
+			ShowNotification(Text, L"Low disk space", NIIF_WARNING);
+			UpdateRecordingTrayTitle();
+		}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		{
+			WCHAR Line[192];
+			StrFormat(Line, L"disk.low_space free_bytes=%llu warn_bytes=%llu guard_bytes=%llu",
+				(unsigned long long)FreeBytes, (unsigned long long)WarnBytes, (unsigned long long)GuardBytes);
+			AppendStopTrace(Line);
+		}
+#endif
+	}
+	else if (gDiskGuardWarned && FreeBytes > WarnBytes + HysteresisBytes)
+	{
+		gDiskGuardWarned = FALSE;
+		if (!gCliOneShot)
+		{
+			UpdateRecordingTrayTitle();
+		}
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		AppendStopTrace(L"disk.low_space_cleared");
+#endif
+	}
+}
+
 static void StartRecording(ID3D11Device* Device, HWND Window)
 {
 	CancelDelayedCapture();
@@ -2919,27 +3215,58 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		return;
 	}
 
-	WCHAR DiskGuardFolder[MAX_PATH];
-	LPCWSTR DiskGuardPath = gConfig.OutputFolder;
-	if (gCliOutputPath[0])
+	if (DiskGuardEnabled())
 	{
-		StrCpyNW(DiskGuardFolder, gRecordingPath, _countof(DiskGuardFolder));
-		if (PathRemoveFileSpecW(DiskGuardFolder) && DiskGuardFolder[0])
+		UINT64 FreeBytes = 0;
+		DWORD SpaceError = ERROR_SUCCESS;
+		if (!QueryDiskFreeBytes(OutputDirectory, &FreeBytes, &SpaceError))
 		{
-			DiskGuardPath = DiskGuardFolder;
+			WCHAR ErrorText[320];
+			WCHAR Text[1024];
+			FormatDiskError(SpaceError, ErrorText, _countof(ErrorText));
+			StrFormat(Text,
+				L"CamStudio could not check free disk space, so recording was not started.\n\n"
+				L"Folder: %ls\nError: %ls\n\n"
+				L"Check that the folder exists and is available, or choose another output folder in Settings.",
+				OutputDirectory, ErrorText);
+			if (gCliOneShot)
+			{
+				Recording__WriteCliWarning(Text);
+			}
+			else
+			{
+				CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
+			}
+			ScreenCapture_Stop(&gCapture);
+			ID3D11Device_Release(Device);
+			return;
 		}
-	}
 
-	if (gConfig.EnableDiskGuard && !HasMinimumDiskSpaceMB(DiskGuardPath, gConfig.MinFreeSpaceMB))
-	{
-		WCHAR Text[256];
-		StrFormat(Text,
-			L"Not enough free disk space to start recording.\n\nRequired free space: %u MB\n\nFree some space or choose another output folder.",
-			gConfig.MinFreeSpaceMB);
-		CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
-		ScreenCapture_Stop(&gCapture);
-		ID3D11Device_Release(Device);
-		return;
+		UINT64 GuardBytes = DiskGuardBytes();
+		if (FreeBytes < GuardBytes)
+		{
+			WCHAR FreeText[64];
+			WCHAR GuardText[64];
+			WCHAR Text[1024];
+			FormatDiskSpace(FreeBytes, FreeText, _countof(FreeText));
+			FormatDiskSpace(GuardBytes, GuardText, _countof(GuardText));
+			StrFormat(Text,
+				L"Not enough free disk space to start recording.\n\n"
+				L"Folder: %ls\nFree space: %ls\nRequired: %ls (disk guard)\n\n"
+				L"Free some space on this drive, or choose another output folder in Settings.",
+				OutputDirectory, FreeText, GuardText);
+			if (gCliOneShot)
+			{
+				Recording__WriteCliWarning(Text);
+			}
+			else
+			{
+				CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
+			}
+			ScreenCapture_Stop(&gCapture);
+			ID3D11Device_Release(Device);
+			return;
+		}
 	}
 
 	DWM_TIMING_INFO Info = { .cbSize = sizeof(Info) };
@@ -3167,6 +3494,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	UNREFERENCED_PARAMETER(UpdateTimer);
 #endif
 	gRecording = TRUE;
+	StartDiskGuard(OutputDirectory);
 	UpdateTrayIcon(GetCurrentTrayIcon());
 	UpdateRecordingTrayTitle();
 	gRecordingState = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
@@ -3218,6 +3546,7 @@ static void StopRecording(void)
 
 	KillTimer(gWindow, CAMSTUDIO_VIDEO_UPDATE_TIMER);
 	InterlockedExchange(&gVideoUpdateRequested, 0);
+	StopDiskGuard();
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.video_timer_stopped");
 #endif
@@ -4347,6 +4676,11 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			{
 				InterlockedExchange(&gAudioEncodeRequested, 1);
 				SetEvent(gAudioEncodeEvent);
+				return 0;
+			}
+			else if (WParam == CAMSTUDIO_DISK_GUARD_TIMER)
+			{
+				CheckDiskGuard();
 				return 0;
 			}
 			else if (WParam == CAMSTUDIO_VIDEO_UPDATE_TIMER)
