@@ -21,6 +21,8 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - System audio capture and application-local audio capture
 - AAC and FLAC audio encoding
 - Configurable output folder and optional "open when finished" behavior
+- Post-recording summary with duration, resolution, frame rate, audio, drops and size, plus Open, Show in folder, Copy path and Delete
+- JSON manifest beside every finished recording with SHA-256, UTC timestamps, the settings actually used and drop counters ([schema](docs/recording-manifest.md))
 - Recording limits by duration or file size
 - Fragmented MP4 by default for H.264, so a crash, kill or logoff keeps the recording playable; unfinished files are renamed and listed at next launch
 - Resolution, frame rate, bitrate, and scaling controls
@@ -43,7 +45,7 @@ Use the same hotkey again to stop the recording.
 2. Launch `camstudio-x64.exe`. V3 builds are distributed as a portable executable.
 3. Choose your output folder, capture mode, video codec, and audio settings.
 4. Start recording with one of the default hotkeys.
-5. Press the same hotkey again to stop. CamStudio saves the recording as an MP4 file.
+5. Press the same hotkey again to stop. CamStudio saves the recording as an MP4 file, shows a summary, and writes a JSON manifest beside it.
 
 ## Brief History
 

@@ -139,6 +139,12 @@ Risk is delivery risk, not user risk.
 - Actions: Open, Show in folder, Copy path, Delete. Trim appears here once 3.6
   lands.
 - Never blocks a CLI one-shot or a headless run.
+- Status: passed on the reference machine, 30 November 2026. Evidence in
+  `C:\DEV\B6TEST\evidence\roadmap-c3-c4-2026-11-29\`. The summary appeared
+  0.38-1.14 s after stop; all four actions were present, Copy path and
+  confirmed Delete were exercised, and Open/Show in folder use the existing
+  shell helpers; a CLI one-shot showed no summary; 8 s video-only and
+  5-minute 1080p60 mic+system runs were recorded.
 
 **C4 - JSON manifest**
 
@@ -149,6 +155,12 @@ Risk is delivery risk, not user risk.
 - Written atomically. If the manifest cannot be written, the recording still
   saves and the summary says so.
 - The hash matches `certutil -hashfile <file> SHA256`.
+- Status: passed on the reference machine, 30 November 2026. Evidence in
+  `C:\DEV\B6TEST\evidence\roadmap-c3-c4-2026-11-29\`. The manifest parsed with
+  `ConvertFrom-Json`; SHA-256 and size matched `certutil` and `ffprobe`;
+  frames matched the packet count; a forced write failure kept the recording,
+  warned quietly and left the CLI exit code at 0; recovered files get a
+  `recovered` manifest. Schema: `docs/recording-manifest.md`.
 
 **C5 - Crash-report bundle**
 
@@ -616,3 +628,6 @@ telemetry, and the portable single exe stays.
   releases are now gated by exit criteria.
 - 29 November 2026: resolved the five blocking decisions; the Settings dialog
   is extended, not redesigned, in this roadmap.
+- 30 November 2026: C3 (post-recording summary) and C4 (JSON manifest) passed
+  their acceptance criteria on the reference machine; the rest of 3.4 remains
+  open.
