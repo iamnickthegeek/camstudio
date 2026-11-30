@@ -5,6 +5,7 @@ November 2026. C1 is **not marked done** in `ROADMAP.md` because the
 first-time-user timing criterion has not yet been run with a real user.
 **Branch:** `feat/3.4-c1-preflight`, stacked on `feat/3.4-c6-disk-guard`
 **Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings.
+GitHub Actions x64 and arm64 builds pass for this branch (run 46466929484).
 **Version:** unchanged at 3.3.0 (no release was cut)
 **Binary SHA-256:** `95359422E5589B6806E99CFD0F398ADEEB6E09CCC52F3E03294D862A4762BDB0`
 (180,224 bytes), also in
