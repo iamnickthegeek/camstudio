@@ -178,6 +178,16 @@ Risk is delivery risk, not user risk.
   reached.
 - At the guard, recording stops cleanly and the file remains playable.
 - A true disk-full test is added to the validation matrix.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c6-validation.md` for the thresholds, test table and
+  screenshots. The start refusal shows the folder, free space, guard and an
+  action; the default warning is 1024 MB for a 512 MB guard; a real 7.5 GB
+  scratch volume produced the warning, a guard stop that finalized a playable
+  MP4 with a matching manifest hash, and a guard-off true disk-full that kept a
+  playable `.tmp` without hanging. A 504 MB free-space guard stop still
+  finalized. The tray balloon was posted but Windows did not render it on this
+  machine; the tray tooltip and title carried the warning and were captured.
+  The rest of 3.4 remains open.
 
 **C7 - Tray health**
 
@@ -631,3 +641,6 @@ telemetry, and the portable single exe stays.
 - 30 November 2026: C3 (post-recording summary) and C4 (JSON manifest) passed
   their acceptance criteria on the reference machine; the rest of 3.4 remains
   open.
+- 30 November 2026: C6 (disk guard and low-space warnings) passed its acceptance
+  criteria on the reference machine, including a true disk-full test on a
+  disposable USB volume; the rest of 3.4 remains open.

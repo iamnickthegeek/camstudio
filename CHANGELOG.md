@@ -9,6 +9,11 @@ Changelog
  * recovered `.tmp.mp4` files get a manifest with `result: "recovered"` and null session values; path, size and hash are filled in
  * document the schema in `docs/recording-manifest.md` and the validation record with screenshots in `docs/2026-11-30-c3-c4-validation.md`
  * tests: 5-minute 1080p60 mic+system, 8-second video-only, CLI one-shot, manifest write failure, recovery after a kill, CLI exit codes 0/1/2 and no new network calls
+ * add the C6 disk guard: the start-time check now shows the output folder, free space, required guard and an action, and refuses when the free-space query itself fails; CLI prints to stderr and exits 2
+ * warn once during recording at guard + max(512 MB, guard / 2), which is 1 GB with the default 512 MB guard: tray balloon, `Recording - low disk space` title and tooltip, or a stderr line for CLI; restore the title when space recovers
+ * at the guard, stop through the normal stop path so the file finalizes, the C3 summary and C4 manifest still appear, and CLI exits 3; a real test stopped at 504 MB free and still finalized
+ * query the actual output folder on a 2-second timer, never per frame; a failed query warns once and either continues (folder still present) or stops cleanly (folder gone)
+ * validate start refusal, warning, warning clear, guard stop, default thresholds, finalize headroom, true disk-full, recovery, CLI exit codes 0/1/2/3, 1080p60 regression and no new network calls; see `docs/2026-11-30-c6-validation.md`
 
 ##### 2026.11.27 (3.3.0)
  * version 3.3.0: smoother capture under load, steadier audio sync, and safer defaults

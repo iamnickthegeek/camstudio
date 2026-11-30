@@ -23,6 +23,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - Configurable output folder and optional "open when finished" behavior
 - Post-recording summary with duration, resolution, frame rate, audio, drops and size, plus Open, Show in folder, Copy path and Delete
 - JSON manifest beside every finished recording with SHA-256, UTC timestamps, the settings actually used and drop counters ([schema](docs/recording-manifest.md))
+- Disk guard with a start-time refusal, an in-recording low-space warning and a clean stop before the drive fills ([details](docs/2026-11-30-c6-validation.md))
 - Recording limits by duration or file size
 - Fragmented MP4 by default for H.264, so a crash, kill or logoff keeps the recording playable; unfinished files are renamed and listed at next launch
 - Resolution, frame rate, bitrate, and scaling controls
