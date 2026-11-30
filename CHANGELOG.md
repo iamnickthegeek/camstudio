@@ -2,7 +2,7 @@ Changelog
 =========
 
 ##### Unreleased (3.4 development)
- * add a post-recording summary (C3): after an interactive stop, a modeless window shows duration, resolution, frame rate, codec, audio sources, dropped frames, dropped audio and size, with Open, Show in folder, Copy path and Delete (confirmed); it never appears for a CLI one-shot or a headless run and does not block one
+ * add a post-recording summary (C3): after an interactive stop, a modeless window shows duration, resolution, frame rate, codec, audio sources, dropped frames, dropped audio and size, with Open, Show in folder, Copy path and Delete (confirmed); it never appears for a CLI one-shot or a headless run and does not block one; the window measures its own text and sizes itself at the current monitor DPI, so 4K and 1080p layouts stay tight
  * add a JSON manifest (C4) beside every finished recording as `<name>.mp4.json`: schema version, app version, path, size, SHA-256 of the final file, ISO-8601 UTC start/end, duration, paused time, capture mode, actual video settings and drops, actual audio settings and drops, hardware-encoder and fragmented-container flags, and a result; UTF-8, lowercase hex, written atomically with a temporary file and `MoveFileExW`
  * hash the final `.mp4` with the Windows BCrypt SHA-256 API in streaming chunks, never the `.tmp`; verify with `certutil -hashfile <file> SHA256`
  * a manifest write failure leaves the recording saved, warns quietly (tray balloon, or stderr for CLI) and keeps CLI exit code 0; the summary says the manifest was not written

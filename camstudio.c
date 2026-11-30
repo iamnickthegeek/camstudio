@@ -2542,6 +2542,147 @@ static void Recording__OpenFromSummary(HWND Window)
 	}
 }
 
+static UINT Recording__GetWindowDpi(HWND Window)
+{
+	typedef UINT (WINAPI* GetDpiForWindowProc)(HWND);
+	static GetDpiForWindowProc Proc;
+	if (Proc == NULL)
+	{
+		Proc = (GetDpiForWindowProc)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+	}
+	UINT Dpi = Proc ? Proc(Window) : 0;
+	return Dpi != 0 ? Dpi : 96;
+}
+
+static int Recording__ScaleForDpi(HWND Window, int Value)
+{
+	return MulDiv(Value, (int)Recording__GetWindowDpi(Window), 96);
+}
+
+// Size the summary to its actual text at the current monitor DPI. Dialog
+// units alone made the window too tall at 200%, leaving a large empty area
+// above the buttons. Measure with the dialog font and lay the controls out in
+// pixels, then centre the finished window.
+static void Recording__LayoutSummary(HWND Window)
+{
+	HWND Text = GetDlgItem(Window, ID_SUMMARY_TEXT);
+	if (Text == NULL)
+	{
+		return;
+	}
+
+	HDC Dc = GetDC(Window);
+	if (Dc == NULL)
+	{
+		return;
+	}
+
+	HFONT Font = (HFONT)SendMessageW(Text, WM_GETFONT, 0, 0);
+	if (Font == NULL)
+	{
+		Font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+	}
+	HGDIOBJ OldFont = NULL;
+	if (Font != NULL)
+	{
+		OldFont = SelectObject(Dc, Font);
+	}
+
+	RECT TextRect = { 0, 0, 0, 0 };
+	DrawTextW(Dc, gSummaryText, -1, &TextRect, DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS);
+	int TextWidth = TextRect.right - TextRect.left;
+	int TextHeight = TextRect.bottom - TextRect.top;
+
+	int MaxTextWidth = Recording__ScaleForDpi(Window, 700);
+	if (TextWidth > MaxTextWidth)
+	{
+		TextRect = (RECT){ 0, 0, MaxTextWidth, 0 };
+		DrawTextW(Dc, gSummaryText, -1, &TextRect,
+			DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK);
+		TextWidth = TextRect.right - TextRect.left;
+		TextHeight = TextRect.bottom - TextRect.top;
+	}
+
+	if (OldFont != NULL)
+	{
+		SelectObject(Dc, OldFont);
+	}
+	ReleaseDC(Window, Dc);
+
+	if (TextWidth <= 0 || TextHeight <= 0)
+	{
+		return;
+	}
+
+	int Padding = Recording__ScaleForDpi(Window, 8);
+	int TextPad = Recording__ScaleForDpi(Window, 2);
+
+	// The button row keeps its template widths; only its position changes.
+	static const int ButtonIds[] =
+	{
+		ID_SUMMARY_OPEN,
+		ID_SUMMARY_FOLDER,
+		ID_SUMMARY_COPY,
+		ID_SUMMARY_DELETE,
+		IDCANCEL,
+	};
+
+	RECT ButtonRects[ARRAYSIZE(ButtonIds)];
+	for (size_t Index = 0; Index < ARRAYSIZE(ButtonIds); Index++)
+	{
+		HWND Button = GetDlgItem(Window, ButtonIds[Index]);
+		if (Button == NULL)
+		{
+			return;
+		}
+		GetWindowRect(Button, &ButtonRects[Index]);
+		MapWindowPoints(NULL, Window, (POINT*)&ButtonRects[Index], 2);
+	}
+	int ButtonHeight = ButtonRects[0].bottom - ButtonRects[0].top;
+	int ButtonRowLeft = ButtonRects[0].left;
+	int ButtonRowWidth = ButtonRects[ARRAYSIZE(ButtonRects) - 1].right - ButtonRowLeft;
+
+	int ClientWidth = max(TextWidth, ButtonRowWidth) + 2 * Padding;
+	int ClientHeight = Padding + TextHeight + TextPad + Padding + ButtonHeight + Padding;
+
+	RECT WindowRect;
+	RECT ClientRect;
+	GetWindowRect(Window, &WindowRect);
+	GetClientRect(Window, &ClientRect);
+	int FrameWidth = (WindowRect.right - WindowRect.left) - ClientRect.right;
+	int FrameHeight = (WindowRect.bottom - WindowRect.top) - ClientRect.bottom;
+	int WindowWidth = ClientWidth + FrameWidth;
+	int WindowHeight = ClientHeight + FrameHeight;
+
+	int X = 0;
+	int Y = 0;
+	MONITORINFO MonitorInfo = { .cbSize = sizeof(MonitorInfo) };
+	HMONITOR Monitor = MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST);
+	if (Monitor != NULL && GetMonitorInfoW(Monitor, &MonitorInfo))
+	{
+		int WorkWidth = MonitorInfo.rcWork.right - MonitorInfo.rcWork.left;
+		int WorkHeight = MonitorInfo.rcWork.bottom - MonitorInfo.rcWork.top;
+		X = MonitorInfo.rcWork.left + max(0, (WorkWidth - WindowWidth) / 2);
+		Y = MonitorInfo.rcWork.top + max(0, (WorkHeight - WindowHeight) / 2);
+	}
+
+	SetWindowPos(Window, NULL, X, Y, WindowWidth, WindowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+	SetWindowPos(Text, NULL, Padding, Padding, ClientWidth - 2 * Padding, TextHeight + TextPad,
+		SWP_NOZORDER | SWP_NOACTIVATE);
+
+	int RowX = Padding + max(0, (ClientWidth - 2 * Padding - ButtonRowWidth) / 2);
+	int RowY = ClientHeight - Padding - ButtonHeight;
+	for (size_t Index = 0; Index < ARRAYSIZE(ButtonIds); Index++)
+	{
+		HWND Button = GetDlgItem(Window, ButtonIds[Index]);
+		int Width = ButtonRects[Index].right - ButtonRects[Index].left;
+		SetWindowPos(Button, NULL,
+			RowX + (ButtonRects[Index].left - ButtonRowLeft), RowY, Width, ButtonHeight,
+			SWP_NOZORDER | SWP_NOACTIVATE);
+	}
+}
+
 static INT_PTR CALLBACK RecordingSummaryDialogProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
 {
 	(void)LParam;
@@ -2550,6 +2691,7 @@ static INT_PTR CALLBACK RecordingSummaryDialogProc(HWND Window, UINT Message, WP
 	{
 	case WM_INITDIALOG:
 		SetDlgItemTextW(Window, ID_SUMMARY_TEXT, gSummaryText);
+		Recording__LayoutSummary(Window);
 		return TRUE;
 
 	case WM_COMMAND:
@@ -2667,7 +2809,7 @@ static void Recording__ShowSummary(const RecordingResult* Result, BOOL ManifestW
 
 	*Dialog = (DLGTEMPLATE)
 	{
-		.style = DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+		.style = DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU,
 		.dwExtendedStyle = WS_EX_APPWINDOW,
 		.cdit = ItemCount,
 		.cx = 340,
@@ -2679,6 +2821,8 @@ static void Recording__ShowSummary(const RecordingResult* Result, BOOL ManifestW
 		(LPCDLGTEMPLATEW)Data, NULL, RecordingSummaryDialogProc, 0);
 	if (gSummaryWindow != NULL)
 	{
+		// WM_INITDIALOG has measured the text and sized the hidden window.
+		ShowWindow(gSummaryWindow, SW_SHOWNORMAL);
 		// Appear in front of the app the user just stopped, without staying
 		// always-on-top. The window is modeless, so nothing is blocked.
 		SetForegroundWindow(gSummaryWindow);
