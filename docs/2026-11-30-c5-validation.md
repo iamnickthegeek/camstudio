@@ -4,8 +4,9 @@
 **Branch:** `feat/3.4-c5-crash-bundle`, stacked on `feat/3.4-c2-hud`
 **Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings
 **Version:** unchanged at 3.3.0 (no release was cut)
-**Binary SHA-256:** `PENDING`
-(also in `build\binary-sha256.txt` in the evidence folder)
+**Build label:** `v3.3.0-18-g2c80b68`
+**Binary SHA-256:** `CAB3A3A9975E6FB6FD55B840C2420B47080F8612C220415CC07AA1F53B1712F6`
+(221,696 bytes; also in `build\binary-sha256.txt` in the evidence folder)
 
 The raw evidence, including the report folders, file listings, scans, the UI
 automation scripts, the test-only hook source, logs and screenshots, is on the
