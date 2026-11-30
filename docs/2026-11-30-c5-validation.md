@@ -140,7 +140,7 @@ completion window say so.
 | No network calls | pass; 0 TCP and 0 UDP endpoints during a report build |
 | DPI 225% (host) | pass; completion window 1498x536 at 1171,778, centred, no clipped text |
 | DPI 100% (DPI-unaware compatibility run) | pass; completion window 1485x509, no clipped text |
-| Keyboard | pass; menu reached and used by keyboard, picker Cancel button in the tab order, Esc/Close return, visible focus |
+| Keyboard | pass; menu reached and used by keyboard; picker Cancel and completion-window Close return; visible focus on the default Open folder button. Esc in the picker was not separately exercised; it is the standard Windows dialog |
 | C3 summary after a normal stop | pass; summary appeared, manifest and file intact |
 | C4 manifest after a normal stop | pass; `result: ok`, SHA-256 matched `certutil` |
 | C2 HUD during the test recording | pass; recording ran normally with the HUD setting on |
@@ -182,6 +182,12 @@ of text, well under the 10 MB target. Text files are UTF-8 with a BOM.
   Their source is in the evidence folder and they are not in the committed
   binary. The production code path is the same; the final binary was rebuilt
   without them and the CLI tests were rerun.
+- **The production fallback start folder was not exercised end to end.** The
+  picker suggests `Documents\CamStudio reports` when it exists and otherwise
+  falls back to Documents. On this machine Documents is a OneDrive reparse
+  point that refused a new subfolder, so the automated run used a test-only
+  start folder. The picker still accepts any writable folder, and the
+  unwritable-folder failure path was tested separately.
 - **Exit 3 was not rerun.** C6 validated the guard-stop exit 3 on this CLI path
   and C5 did not change it.
 - **arm64 runtime behaviour is not tested on this machine.** The local arm64
