@@ -97,6 +97,10 @@ typedef struct
 
 	volatile LONG VideoDiscontinuity;
 	UINT64 VideoLastTime;
+	// Last timestamp the sink writer processed, in MF 100ns units. Read from
+	// the writer during finalize; this is the file timeline, not the capture
+	// clock, so dropped audio and stream ticks cannot inflate it.
+	LONGLONG FinalEndTime;
 	BOOL   VideoHaveLastFrame;
 	volatile LONG WriteFailed; // a sink writer call failed; the recording cannot continue
 	DWORD  VideoLastFrameSampleIndex;
@@ -161,6 +165,9 @@ typedef struct
 	_Atomic(uint64_t) DiagMicBackpressure;
 	_Atomic(uint64_t) DiagAudioDropped;
 	_Atomic(uint64_t) DiagMicDropped;
+	// Video samples actually written. The manifest reports this as the frame
+	// count instead of guessing it from duration * fps.
+	_Atomic(uint64_t) VideoFramesWritten;
 }
 Encoder;
 
@@ -1302,6 +1309,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	Encoder->StartTime = 0;
 	Encoder->AudioNextSampleTime = 0;
 	Encoder->MicNextSampleTime = 0;
+	Encoder->FinalEndTime = 0;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	atomic_store_explicit(&Encoder->DiagVideoSampleWaitFailures, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagVideoDuplicateFrames, 0, memory_order_relaxed);
@@ -1311,6 +1319,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	atomic_store_explicit(&Encoder->DiagMicBackpressure, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagAudioDropped, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagMicDropped, 0, memory_order_relaxed);
+	atomic_store_explicit(&Encoder->VideoFramesWritten, 0, memory_order_relaxed);
 	Encoder->Writer = Writer;
 	Writer = NULL;
 	Resampler = NULL;
@@ -1385,6 +1394,22 @@ static BOOL Encoder__Finalize(Encoder* Encoder)
 	HRESULT FinalizeResult = E_FAIL;
 	if (Encoder->Writer)
 	{
+		// The last timestamp the writer processed is the best source for the
+		// container duration. Capture it before Finalize releases the writer.
+		MF_SINK_WRITER_STATISTICS Stats = { .cb = sizeof(Stats) };
+		LONGLONG EndTime = 0;
+		if (SUCCEEDED(IMFSinkWriter_GetStatistics(Encoder->Writer, Encoder->VideoStreamIndex, &Stats)))
+		{
+			EndTime = Stats.llLastTimestampProcessed;
+		}
+		if (Encoder->AudioStreamIndex >= 0 &&
+			SUCCEEDED(IMFSinkWriter_GetStatistics(Encoder->Writer, Encoder->AudioStreamIndex, &Stats)) &&
+			Stats.llLastTimestampProcessed > EndTime)
+		{
+			EndTime = Stats.llLastTimestampProcessed;
+		}
+		Encoder->FinalEndTime = EndTime;
+
 		FinalizeResult = IMFSinkWriter_Finalize(Encoder->Writer);
 		IMFSinkWriter_Release(Encoder->Writer);
 		Encoder->Writer = NULL;
@@ -1462,7 +1487,8 @@ BOOL Encoder_Stop(Encoder* Encoder)
 static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Timestamp)
 {
 	IMFSample* Sample = Encoder->VideoSample[Index];
-	HR(IMFSample_SetSampleDuration(Sample, MFllMulDiv(Encoder->FramerateDen, MF_UNITS_PER_SECOND, Encoder->FramerateNum, 0)));
+	LONGLONG Duration = MFllMulDiv(Encoder->FramerateDen, MF_UNITS_PER_SECOND, Encoder->FramerateNum, 0);
+	HR(IMFSample_SetSampleDuration(Sample, Duration));
 	HR(IMFSample_SetSampleTime(Sample, Timestamp));
 
 	if (InterlockedExchange(&Encoder->VideoDiscontinuity, 0))
@@ -1491,6 +1517,7 @@ static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Ti
 	}
 
 	IMFSample_Release(Sample);
+	atomic_fetch_add_explicit(&Encoder->VideoFramesWritten, 1, memory_order_relaxed);
 	Encoder->VideoHaveLastFrame = TRUE;
 	Encoder->VideoLastFrameSampleIndex = Index;
 	return TRUE;

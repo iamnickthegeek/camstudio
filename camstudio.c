@@ -12,6 +12,8 @@
 #include <shellapi.h>
 #include <windowsx.h>
 #include <stdlib.h>
+#include <stdarg.h>
+#include <bcrypt.h>
 
 #pragma comment (lib, "ntdll")
 #pragma comment (lib, "kernel32")
@@ -38,6 +40,7 @@
 #pragma comment (lib, "OneCore")
 #pragma comment (lib, "CoreMessaging")
 #pragma comment (lib, "winhttp")
+#pragma comment (lib, "bcrypt")
 
 #if defined(_M_AMD64)
 // this is needed to be able to use Nvidia Media Foundation encoders on Optimus systems
@@ -48,6 +51,14 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define WM_CAMSTUDIO_STOP_CAPTURE    (WM_USER+2)
 #define WM_CAMSTUDIO_TRAY_TITLE      (WM_USER+3)
 #define WM_CAMSTUDIO_COMMAND         (WM_USER+4)
+
+// Post-recording summary controls (C3). These are runtime dialog-template ids,
+// separate from the settings dialog ids in camstudio_config.h.
+#define ID_SUMMARY_TEXT        2000
+#define ID_SUMMARY_OPEN        2001
+#define ID_SUMMARY_FOLDER      2002
+#define ID_SUMMARY_COPY        2003
+#define ID_SUMMARY_DELETE      2004
 
 #define CAMSTUDIO_AUDIO_CAPTURE_TIMER    1
 #define CAMSTUDIO_AUDIO_CAPTURE_INTERVAL 50 // msec
@@ -179,6 +190,76 @@ static BOOL gCliMinimize;
 static WCHAR gCliOutputPath[MAX_PATH];
 static int gExitCode;
 
+// Session values snapshotted at recording start. The manifest reports what was
+// actually used, not what the INI happens to say when stop finishes.
+typedef struct
+{
+	DWORD CaptureMode;
+	DWORD VideoCodec;
+	DWORD VideoProfile;
+	BOOL HardwareEncoder;
+	BOOL Fragmented;
+	BOOL SystemAudio;
+	BOOL Microphone;
+	DWORD AudioCodec;
+	DWORD AudioChannels;
+	DWORD AudioSampleRate;
+	FILETIME StartedAt;
+	BOOL HaveStartedAt;
+}
+RecordingSession;
+
+// One completed recording. Shared by the JSON manifest (C4) and the summary
+// window (C3), so both report the same numbers.
+typedef struct
+{
+	WCHAR Path[MAX_PATH];
+	WCHAR ManifestPath[MAX_PATH];
+	UINT64 SizeBytes;
+	UINT64 DurationMs;
+	UINT64 PausedMs;
+	UINT64 Frames;
+	UINT64 DroppedFrames;
+	UINT64 DroppedAudio;
+	UINT64 DroppedAudioEncoder;
+	UINT64 DroppedAudioCapture;
+	DWORD Width;
+	DWORD Height;
+	DWORD FpsNum;
+	DWORD FpsDen;
+	DWORD CaptureMode;
+	DWORD VideoCodec;
+	DWORD VideoProfile;
+	DWORD AudioCodec;
+	DWORD AudioChannels;
+	DWORD AudioSampleRate;
+	BOOL HardwareEncoder;
+	BOOL Fragmented;
+	BOOL VideoKnown;
+	BOOL AudioKnown;
+	BOOL TimingKnown;
+	BOOL HaveAudio;
+	BOOL Microphone;
+	BOOL SystemAudio;
+	FILETIME StartedAt;
+	FILETIME EndedAt;
+	LPCWSTR Result;
+}
+RecordingResult;
+
+static RecordingSession gRecordingSession;
+static RecordingResult gRecordingResult;
+static FILETIME gRecordingEndUtc;
+static BOOL gRecordingHaveEndUtc;
+static UINT64 gRecordingSystemAudioOverflow;
+static UINT64 gRecordingMicAudioOverflow;
+static DWORD gRecordingCaptureMode;
+static BOOL gAppClosing;
+static HWND gSummaryWindow;
+static WCHAR gSummaryText[2048];
+static WCHAR gSummaryPath[MAX_PATH];
+static WCHAR gSummaryManifestPath[MAX_PATH];
+
 // CLI one-shot exit codes. 0 means the file was saved normally; 1 is a bad
 // command line, 2 means recording could not start, and 3 means the recording
 // ended with a problem (early stop, failed rename/finalize, nothing captured).
@@ -202,6 +283,8 @@ static UINT64 gDiagTraceNextHeartbeat;
 
 static void CancelDelayedCapture(void);
 static BOOL TryGetLegacyConfigPath(LPCWSTR NewConfigPath, WCHAR* LegacyConfigPath, size_t LegacyConfigPathCount);
+static BOOL OutputUsesFragmentedContainer(void);
+static void Recording__CloseSummary(void);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static void AppendStopTrace(LPCWSTR Stage);
 #endif
@@ -1665,9 +1748,1105 @@ static void WriteCaptureDiagnosticsSidecar(void)
 }
 #endif
 
+// --- recording manifest (C4) and post-recording summary (C3) ----------------
+//
+// Both are built from the same RecordingResult. The manifest is part of the
+// recording, so it is written for every final .mp4, including a CLI one-shot.
+// The summary is interactive only and never gets in the way of automation.
+
+static void Recording__ReadFileSize(RecordingResult* Result)
+{
+	WIN32_FILE_ATTRIBUTE_DATA Attributes;
+	Result->SizeBytes = 0;
+	if (GetFileAttributesExW(Result->Path, GetFileExInfoStandard, &Attributes))
+	{
+		ULARGE_INTEGER Size = { .LowPart = Attributes.nFileSizeLow, .HighPart = Attributes.nFileSizeHigh };
+		Result->SizeBytes = Size.QuadPart;
+	}
+}
+
+static void Recording__FormatIsoUtc(FILETIME Time, WCHAR* Out, size_t Count)
+{
+	SYSTEMTIME Utc;
+	ULARGE_INTEGER Value = { .LowPart = Time.dwLowDateTime, .HighPart = Time.dwHighDateTime };
+	if (!FileTimeToSystemTime(&Time, &Utc))
+	{
+		_snwprintf(Out, Count, L"");
+		return;
+	}
+	UINT64 Milliseconds = (Value.QuadPart / 10000) % 1000;
+	_snwprintf(Out, Count, L"%04u-%02u-%02uT%02u:%02u:%02u.%03lluZ",
+		Utc.wYear, Utc.wMonth, Utc.wDay, Utc.wHour, Utc.wMinute, Utc.wSecond,
+		(unsigned long long)Milliseconds);
+}
+
+static void Recording__FormatDuration(UINT64 Milliseconds, WCHAR* Out, size_t Count)
+{
+	UINT64 TotalSeconds = Milliseconds / 1000;
+	_snwprintf(Out, Count, L"%02llu:%02llu:%02llu",
+		(unsigned long long)(TotalSeconds / 3600),
+		(unsigned long long)((TotalSeconds / 60) % 60),
+		(unsigned long long)(TotalSeconds % 60));
+}
+
+static void Recording__FormatFps(DWORD Num, DWORD Den, WCHAR* Out, size_t Count)
+{
+	if (Den == 0)
+	{
+		_snwprintf(Out, Count, L"unknown");
+	}
+	else if (Num % Den == 0)
+	{
+		_snwprintf(Out, Count, L"%u fps", Num / Den);
+	}
+	else
+	{
+		_snwprintf(Out, Count, L"%.2f fps", (double)Num / (double)Den);
+	}
+}
+
+static LPCWSTR Recording__VideoCodecName(DWORD Codec)
+{
+	switch (Codec)
+	{
+	case CONFIG_VIDEO_H264: return L"H.264";
+	case CONFIG_VIDEO_H265: return L"H.265/HEVC";
+	case CONFIG_VIDEO_AV1:  return L"AV1";
+	}
+	return L"Unknown";
+}
+
+static LPCWSTR Recording__AudioCodecName(DWORD Codec)
+{
+	return Codec == CONFIG_AUDIO_FLAC ? L"FLAC" : L"AAC";
+}
+
+static LPCWSTR Recording__ProfileName(DWORD Profile)
+{
+	switch (Profile)
+	{
+	case CONFIG_VIDEO_BASE:    return L"Base";
+	case CONFIG_VIDEO_MAIN:    return L"Main";
+	case CONFIG_VIDEO_HIGH:    return L"High";
+	case CONFIG_VIDEO_MAIN_10: return L"Main 10";
+	}
+	return L"Unknown";
+}
+
+static LPCWSTR Recording__VideoCodecJson(DWORD Codec)
+{
+	switch (Codec)
+	{
+	case CONFIG_VIDEO_H264: return L"h264";
+	case CONFIG_VIDEO_H265: return L"hevc";
+	case CONFIG_VIDEO_AV1:  return L"av1";
+	}
+	return L"unknown";
+}
+
+static LPCWSTR Recording__AudioCodecJson(DWORD Codec)
+{
+	return Codec == CONFIG_AUDIO_FLAC ? L"flac" : L"aac";
+}
+
+static LPCWSTR Recording__ProfileJson(DWORD Profile)
+{
+	switch (Profile)
+	{
+	case CONFIG_VIDEO_BASE:    return L"base";
+	case CONFIG_VIDEO_MAIN:    return L"main";
+	case CONFIG_VIDEO_HIGH:    return L"high";
+	case CONFIG_VIDEO_MAIN_10: return L"main10";
+	}
+	return L"unknown";
+}
+
+static LPCWSTR Recording__CaptureModeJson(DWORD Mode)
+{
+	switch (Mode)
+	{
+	case HOT_RECORD_WINDOW:  return L"window";
+	case HOT_RECORD_MONITOR: return L"monitor";
+	case HOT_RECORD_REGION:  return L"region";
+	}
+	return L"unknown";
+}
+
+// Small JSON writer. The manifest is a few KB, so a stack buffer and append
+// helpers are simpler and safer than a chain of _snwprintf calls per field.
+typedef struct
+{
+	char* Data;
+	size_t Capacity;
+	size_t Length;
+	BOOL Ok;
+}
+JsonBuffer;
+
+static void Json__Append(JsonBuffer* Json, const char* Text)
+{
+	if (!Json->Ok)
+	{
+		return;
+	}
+	size_t TextLength = strlen(Text);
+	if (Json->Length + TextLength + 1 > Json->Capacity)
+	{
+		Json->Ok = FALSE;
+		return;
+	}
+	CopyMemory(Json->Data + Json->Length, Text, TextLength);
+	Json->Length += TextLength;
+	Json->Data[Json->Length] = 0;
+}
+
+static void Json__Format(JsonBuffer* Json, const char* Format, ...)
+{
+	if (!Json->Ok)
+	{
+		return;
+	}
+	va_list Args;
+	va_start(Args, Format);
+	int Written = _vsnprintf_s(Json->Data + Json->Length, Json->Capacity - Json->Length, _TRUNCATE, Format, Args);
+	va_end(Args);
+	if (Written < 0)
+	{
+		Json->Ok = FALSE;
+		return;
+	}
+	Json->Length += (size_t)Written;
+}
+
+static void Json__WideString(JsonBuffer* Json, LPCWSTR Text)
+{
+	if (!Json->Ok)
+	{
+		return;
+	}
+	if (Text == NULL)
+	{
+		Json__Append(Json, "null");
+		return;
+	}
+
+	char Utf8[2048];
+	int Utf8Count = WideCharToMultiByte(CP_UTF8, 0, Text, -1, Utf8, sizeof(Utf8), NULL, NULL);
+	if (Utf8Count <= 1)
+	{
+		Json__Append(Json, "\"\"");
+		return;
+	}
+
+	Json__Append(Json, "\"");
+	for (int Index = 0; Index < Utf8Count - 1; Index++)
+	{
+		unsigned char Char = (unsigned char)Utf8[Index];
+		switch (Char)
+		{
+		case '"':  Json__Append(Json, "\\\""); break;
+		case '\\': Json__Append(Json, "\\\\"); break;
+		case '\b': Json__Append(Json, "\\b"); break;
+		case '\f': Json__Append(Json, "\\f"); break;
+		case '\n': Json__Append(Json, "\\n"); break;
+		case '\r': Json__Append(Json, "\\r"); break;
+		case '\t': Json__Append(Json, "\\t"); break;
+		default:
+			if (Char < 0x20)
+			{
+				Json__Format(Json, "\\u%04x", (unsigned)Char);
+			}
+			else
+			{
+				char Byte[2] = { (char)Char, 0 };
+				Json__Append(Json, Byte);
+			}
+			break;
+		}
+	}
+	Json__Append(Json, "\"");
+}
+
+static void Json__UInt(JsonBuffer* Json, BOOL Known, UINT64 Value)
+{
+	if (Known)
+	{
+		Json__Format(Json, "%llu", (unsigned long long)Value);
+	}
+	else
+	{
+		Json__Append(Json, "null");
+	}
+}
+
+static void Json__Bool(JsonBuffer* Json, BOOL Known, BOOL Value)
+{
+	if (!Known)
+	{
+		Json__Append(Json, "null");
+	}
+	else
+	{
+		Json__Append(Json, Value ? "true" : "false");
+	}
+}
+
+static void Json__Fps(JsonBuffer* Json, BOOL Known, DWORD Num, DWORD Den)
+{
+	if (!Known || Den == 0)
+	{
+		Json__Append(Json, "null");
+	}
+	else if (Num % Den == 0)
+	{
+		Json__Format(Json, "%u", Num / Den);
+	}
+	else
+	{
+		Json__Format(Json, "%.2f", (double)Num / (double)Den);
+	}
+}
+
+static BOOL Recording__BuildManifestJson(const RecordingResult* Result, const char* Sha256,
+	char* Buffer, size_t Capacity)
+{
+	JsonBuffer Json = { Buffer, Capacity, 0, TRUE };
+	WCHAR StartedAt[32] = L"";
+	WCHAR EndedAt[32] = L"";
+	if (Result->TimingKnown)
+	{
+		Recording__FormatIsoUtc(Result->StartedAt, StartedAt, _countof(StartedAt));
+		Recording__FormatIsoUtc(Result->EndedAt, EndedAt, _countof(EndedAt));
+	}
+
+	Buffer[0] = 0;
+	Json__Append(&Json, "{\n");
+	Json__Append(&Json, "  \"schema_version\": 1,\n");
+	Json__Append(&Json, "  \"app\": \"CamStudio\",\n");
+	Json__Format(&Json, "  \"app_version\": \"%s\",\n", CAMSTUDIO_VERSION);
+	Json__Append(&Json, "  \"result\": ");
+	Json__WideString(&Json, Result->Result);
+	Json__Append(&Json, ",\n");
+
+	Json__Append(&Json, "  \"file\": {\n");
+	Json__Append(&Json, "    \"path\": ");
+	Json__WideString(&Json, Result->Path);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"name\": ");
+	Json__WideString(&Json, PathFindFileNameW(Result->Path));
+	Json__Append(&Json, ",\n");
+	Json__Format(&Json, "    \"size_bytes\": %llu,\n", (unsigned long long)Result->SizeBytes);
+	Json__Format(&Json, "    \"sha256\": \"%s\"\n", Sha256);
+	Json__Append(&Json, "  },\n");
+
+	Json__Append(&Json, "  \"started_at\": ");
+	if (Result->TimingKnown) { Json__WideString(&Json, StartedAt); } else { Json__Append(&Json, "null"); }
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "  \"ended_at\": ");
+	if (Result->TimingKnown) { Json__WideString(&Json, EndedAt); } else { Json__Append(&Json, "null"); }
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "  \"duration_ms\": ");
+	Json__UInt(&Json, Result->TimingKnown, Result->DurationMs);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "  \"paused_ms\": ");
+	Json__UInt(&Json, Result->TimingKnown, Result->PausedMs);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "  \"capture_mode\": ");
+	if (Result->TimingKnown) { Json__WideString(&Json, Recording__CaptureModeJson(Result->CaptureMode)); }
+	else { Json__Append(&Json, "null"); }
+	Json__Append(&Json, ",\n");
+
+	Json__Append(&Json, "  \"video\": {\n");
+	Json__Append(&Json, "    \"codec\": ");
+	if (Result->VideoKnown) { Json__WideString(&Json, Recording__VideoCodecJson(Result->VideoCodec)); }
+	else { Json__Append(&Json, "null"); }
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"profile\": ");
+	if (Result->VideoKnown) { Json__WideString(&Json, Recording__ProfileJson(Result->VideoProfile)); }
+	else { Json__Append(&Json, "null"); }
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"width\": ");
+	Json__UInt(&Json, Result->VideoKnown, Result->Width);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"height\": ");
+	Json__UInt(&Json, Result->VideoKnown, Result->Height);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"fps\": ");
+	Json__Fps(&Json, Result->VideoKnown, Result->FpsNum, Result->FpsDen);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"frames\": ");
+	Json__UInt(&Json, Result->VideoKnown, Result->Frames);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"dropped_frames\": ");
+	Json__UInt(&Json, Result->VideoKnown, Result->DroppedFrames);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"hardware_encoder\": ");
+	Json__Bool(&Json, Result->VideoKnown, Result->HardwareEncoder);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"fragmented\": ");
+	Json__Bool(&Json, Result->VideoKnown, Result->Fragmented);
+	Json__Append(&Json, "\n");
+	Json__Append(&Json, "  },\n");
+
+	Json__Append(&Json, "  \"audio\": {\n");
+	BOOL HaveAudioSettings = Result->AudioKnown && Result->HaveAudio;
+	Json__Append(&Json, "    \"codec\": ");
+	if (HaveAudioSettings) { Json__WideString(&Json, Recording__AudioCodecJson(Result->AudioCodec)); }
+	else { Json__Append(&Json, "null"); }
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"sample_rate\": ");
+	Json__UInt(&Json, HaveAudioSettings, Result->AudioSampleRate);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"channels\": ");
+	Json__UInt(&Json, HaveAudioSettings, Result->AudioChannels);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"microphone\": ");
+	Json__Bool(&Json, Result->AudioKnown, Result->Microphone);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"system_audio\": ");
+	Json__Bool(&Json, Result->AudioKnown, Result->SystemAudio);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"dropped_audio\": ");
+	Json__UInt(&Json, Result->AudioKnown, Result->DroppedAudio);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"dropped_audio_encoder\": ");
+	Json__UInt(&Json, Result->AudioKnown, Result->DroppedAudioEncoder);
+	Json__Append(&Json, ",\n");
+	Json__Append(&Json, "    \"dropped_audio_capture\": ");
+	Json__UInt(&Json, Result->AudioKnown, Result->DroppedAudioCapture);
+	Json__Append(&Json, "\n");
+	Json__Append(&Json, "  }\n");
+	Json__Append(&Json, "}\n");
+
+	return Json.Ok;
+}
+
+static BOOL Recording__Sha256File(LPCWSTR Path, char* OutHex)
+{
+	BCRYPT_ALG_HANDLE Algorithm = NULL;
+	BCRYPT_HASH_HANDLE Hash = NULL;
+	HANDLE File = INVALID_HANDLE_VALUE;
+	BYTE* Chunk = NULL;
+	BYTE Digest[32];
+	BOOL Ok = FALSE;
+	DWORD ChunkSize = 1024 * 1024;
+	DWORD Read = 0;
+	int Index = 0;
+	static const char Hex[] = "0123456789abcdef";
+
+	OutHex[0] = 0;
+
+	if (BCryptOpenAlgorithmProvider(&Algorithm, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0)
+	{
+		goto done;
+	}
+	if (BCryptCreateHash(Algorithm, &Hash, NULL, 0, NULL, 0, 0) < 0)
+	{
+		goto done;
+	}
+
+	File = CreateFileW(Path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+		NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		goto done;
+	}
+
+	Chunk = (BYTE*)HeapAlloc(GetProcessHeap(), 0, ChunkSize);
+	if (Chunk == NULL)
+	{
+		goto done;
+	}
+
+	for (;;)
+	{
+		if (!ReadFile(File, Chunk, ChunkSize, &Read, NULL))
+		{
+			goto done;
+		}
+		if (Read == 0)
+		{
+			break;
+		}
+		if (BCryptHashData(Hash, Chunk, Read, 0) < 0)
+		{
+			goto done;
+		}
+	}
+
+	if (BCryptFinishHash(Hash, Digest, sizeof(Digest), 0) < 0)
+	{
+		goto done;
+	}
+
+	for (Index = 0; Index < (int)sizeof(Digest); Index++)
+	{
+		OutHex[Index * 2] = Hex[Digest[Index] >> 4];
+		OutHex[Index * 2 + 1] = Hex[Digest[Index] & 0x0F];
+	}
+	OutHex[sizeof(Digest) * 2] = 0;
+	Ok = TRUE;
+
+done:
+	if (Chunk != NULL)
+	{
+		HeapFree(GetProcessHeap(), 0, Chunk);
+	}
+	if (File != INVALID_HANDLE_VALUE)
+	{
+		CloseHandle(File);
+	}
+	if (Hash != NULL)
+	{
+		BCryptDestroyHash(Hash);
+	}
+	if (Algorithm != NULL)
+	{
+		BCryptCloseAlgorithmProvider(Algorithm, 0);
+	}
+	return Ok;
+}
+
+static BOOL Recording__WriteFileAtomic(LPCWSTR FinalPath, const void* Data, DWORD Length)
+{
+	WCHAR TempPath[MAX_PATH];
+	int TempLength = _snwprintf(TempPath, _countof(TempPath), L"%ls.tmp", FinalPath);
+	if (TempLength < 0 || TempLength >= (int)_countof(TempPath))
+	{
+		return FALSE;
+	}
+
+	HANDLE File = CreateFileW(TempPath, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		return FALSE;
+	}
+
+	DWORD Written = 0;
+	BOOL Ok = WriteFile(File, Data, Length, &Written, NULL) && Written == Length;
+	if (Ok)
+	{
+		Ok = FlushFileBuffers(File);
+	}
+	CloseHandle(File);
+
+	if (Ok)
+	{
+		Ok = MoveFileExW(TempPath, FinalPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+	}
+	if (!Ok)
+	{
+		DeleteFileW(TempPath);
+	}
+	return Ok;
+}
+
+static BOOL Recording__WriteManifest(RecordingResult* Result)
+{
+	Result->ManifestPath[0] = 0;
+
+	int ManifestLength = _snwprintf(Result->ManifestPath, _countof(Result->ManifestPath), L"%ls.json", Result->Path);
+	if (ManifestLength < 0 || ManifestLength >= (int)_countof(Result->ManifestPath))
+	{
+		Result->ManifestPath[0] = 0;
+		return FALSE;
+	}
+
+	char Sha256[65];
+	if (!Recording__Sha256File(Result->Path, Sha256))
+	{
+		return FALSE;
+	}
+
+	char Json[8192];
+	if (!Recording__BuildManifestJson(Result, Sha256, Json, sizeof(Json)))
+	{
+		return FALSE;
+	}
+
+	return Recording__WriteFileAtomic(Result->ManifestPath, Json, (DWORD)strlen(Json));
+}
+
+static void Recording__WriteCliWarning(LPCWSTR Text)
+{
+	HANDLE Output = GetStdHandle(STD_ERROR_HANDLE);
+	BOOL CloseOutput = FALSE;
+	if (Output == NULL || Output == INVALID_HANDLE_VALUE)
+	{
+		Output = CreateFileW(L"CONOUT$", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+			NULL, OPEN_EXISTING, 0, NULL);
+		CloseOutput = TRUE;
+	}
+	if (Output == NULL || Output == INVALID_HANDLE_VALUE)
+	{
+		return;
+	}
+
+	WCHAR Line[1200];
+	StrFormat(Line, L"CamStudio: warning: %ls\r\n", Text);
+	DWORD Written = 0;
+	if (GetFileType(Output) == FILE_TYPE_CHAR)
+	{
+		WriteConsoleW(Output, Line, (DWORD)lstrlenW(Line), &Written, NULL);
+	}
+	else
+	{
+		char Utf8[4096];
+		int Utf8Length = WideCharToMultiByte(CP_UTF8, 0, Line, -1, Utf8, sizeof(Utf8), NULL, NULL);
+		if (Utf8Length > 1)
+		{
+			WriteFile(Output, Utf8, (DWORD)(Utf8Length - 1), &Written, NULL);
+		}
+	}
+
+	if (CloseOutput)
+	{
+		CloseHandle(Output);
+	}
+}
+
+static void Recording__WarnManifestFailure(const RecordingResult* Result)
+{
+	WCHAR Text[1024];
+	StrFormat(Text,
+		L"The recording was saved, but its JSON manifest could not be written:\n\n%ls",
+		Result->ManifestPath[0] ? Result->ManifestPath : Result->Path);
+
+	if (gCliOneShot)
+	{
+		// A script may not have a visible console. Write to stderr so a
+		// redirected run can still see the warning; the exit code stays 0.
+		Recording__WriteCliWarning(Text);
+	}
+	else
+	{
+		ShowNotification(L"Recording saved, but its JSON manifest could not be written.", L"CamStudio", NIIF_WARNING);
+	}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"manifest.write_failed");
+#endif
+}
+
+// Fill the shared result after the encoder has stopped and the file has its
+// final name. Nothing here guesses: unknown values stay zero and are written as
+// null by the manifest.
+static void Recording__FillResult(RecordingResult* Result, BOOL StoppedEarly)
+{
+	ZeroMemory(Result, sizeof(*Result));
+	StrCpyNW(Result->Path, gRecordingPath, _countof(Result->Path));
+	Result->Result = StoppedEarly ? L"stopped_early" : L"ok";
+
+	if (gRecordingSession.HaveStartedAt)
+	{
+		Result->StartedAt = gRecordingSession.StartedAt;
+	}
+	if (gRecordingHaveEndUtc)
+	{
+		Result->EndedAt = gRecordingEndUtc;
+	}
+	Result->TimingKnown = gRecordingSession.HaveStartedAt && gRecordingHaveEndUtc;
+	Result->CaptureMode = gRecordingSession.CaptureMode;
+
+	Result->VideoCodec = gRecordingSession.VideoCodec;
+	Result->VideoProfile = gRecordingSession.VideoProfile;
+	Result->HardwareEncoder = gRecordingSession.HardwareEncoder;
+	Result->Fragmented = gRecordingSession.Fragmented;
+	Result->Width = gEncoder.OutputWidth;
+	Result->Height = gEncoder.OutputHeight;
+	Result->FpsNum = gEncoder.FramerateNum;
+	Result->FpsDen = gEncoder.FramerateDen;
+	Result->VideoKnown = Result->Width != 0 && Result->Height != 0 && Result->FpsDen != 0;
+
+	Result->AudioKnown = TRUE;
+	Result->HaveAudio = gEncoder.AudioStreamIndex >= 0;
+	Result->Microphone = gRecordingSession.Microphone;
+	Result->SystemAudio = gRecordingSession.SystemAudio;
+	if (Result->HaveAudio)
+	{
+		Result->AudioCodec = gRecordingSession.AudioCodec;
+		Result->AudioChannels = gRecordingSession.AudioChannels;
+		Result->AudioSampleRate = gRecordingSession.AudioSampleRate;
+	}
+
+	Result->Frames = atomic_load_explicit(&gEncoder.VideoFramesWritten, memory_order_relaxed);
+	Result->DroppedFrames = gRecordingDroppedFrames;
+	Result->DroppedAudioEncoder =
+		atomic_load_explicit(&gEncoder.DiagAudioDropped, memory_order_relaxed) +
+		atomic_load_explicit(&gEncoder.DiagMicDropped, memory_order_relaxed);
+	Result->DroppedAudioCapture = gRecordingSystemAudioOverflow + gRecordingMicAudioOverflow;
+	Result->DroppedAudio = Result->DroppedAudioEncoder + Result->DroppedAudioCapture;
+
+	if (gTickFreq.QuadPart != 0)
+	{
+		Result->PausedMs = MFllMulDiv(gRecordingPausedTime, 1000, gTickFreq.QuadPart, 0);
+	}
+
+	// Container duration: the writer's last processed timestamp, raised to the
+	// video capture end for video-only files. The writer timestamp covers the
+	// audio tail and empty stream gaps; the capture end covers the last picture
+	// when there is no audio.
+	{
+		LONGLONG EndUnits = gEncoder.FinalEndTime;
+		// Video-only recordings have no audio tail. The writer's last processed
+		// timestamp lags the last picture, so use the capture timeline as well;
+		// that is what the container's movie header and Windows report. With
+		// audio, the writer's audio timestamp is normally the longer one.
+		if (gEncoder.StartTime != 0 && gEncoder.TimePeriod != 0 && gEncoder.VideoHaveLastFrame)
+		{
+			LONGLONG VideoEnd = (LONGLONG)MFllMulDiv(gEncoder.VideoLastTime - gEncoder.StartTime,
+				MF_UNITS_PER_SECOND, gEncoder.TimePeriod, 0);
+			VideoEnd += (LONGLONG)MFllMulDiv(gEncoder.FramerateDen, MF_UNITS_PER_SECOND, gEncoder.FramerateNum, 0);
+			if (VideoEnd > EndUnits)
+			{
+				EndUnits = VideoEnd;
+			}
+		}
+		if (EndUnits > 0)
+		{
+			Result->DurationMs = (UINT64)((EndUnits + 9999) / 10000);
+		}
+	}
+
+	Recording__ReadFileSize(Result);
+}
+
+static void Recording__BuildSummaryText(const RecordingResult* Result, BOOL ManifestWritten,
+	WCHAR* Text, size_t Count)
+{
+	WCHAR Duration[32] = L"unknown";
+	WCHAR Fps[32] = L"unknown";
+	WCHAR Size[64] = L"unknown";
+	WCHAR AudioDetail[128] = L"";
+	WCHAR ProfileSuffix[32] = L"";
+	WCHAR ManifestLine[512];
+
+	if (Result->TimingKnown)
+	{
+		Recording__FormatDuration(Result->DurationMs, Duration, _countof(Duration));
+	}
+	Recording__FormatFps(Result->FpsNum, Result->FpsDen, Fps, _countof(Fps));
+	if (Result->SizeBytes != 0)
+	{
+		_snwprintf(Size, _countof(Size), L"%.1f MB", (double)Result->SizeBytes / (1024.0 * 1024.0));
+	}
+	if (Result->VideoKnown)
+	{
+		_snwprintf(ProfileSuffix, _countof(ProfileSuffix), L" (%ls)", Recording__ProfileName(Result->VideoProfile));
+	}
+	if (Result->HaveAudio)
+	{
+		_snwprintf(AudioDetail, _countof(AudioDetail), L" (%ls, %.1f kHz, %ls)",
+			Recording__AudioCodecName(Result->AudioCodec),
+			(double)Result->AudioSampleRate / 1000.0,
+			Result->AudioChannels == 1 ? L"mono" : L"stereo");
+	}
+
+	LPCWSTR AudioSources = L"None";
+	if (Result->HaveAudio)
+	{
+		if (Result->Microphone && Result->SystemAudio)
+		{
+			AudioSources = L"Microphone + system audio";
+		}
+		else if (Result->Microphone)
+		{
+			AudioSources = L"Microphone";
+		}
+		else if (Result->SystemAudio)
+		{
+			AudioSources = L"System audio";
+		}
+	}
+
+	if (ManifestWritten)
+	{
+		_snwprintf(ManifestLine, _countof(ManifestLine), L"Manifest: %ls", PathFindFileNameW(Result->ManifestPath));
+	}
+	else
+	{
+		StrCpyW(ManifestLine, L"Manifest: not written (see warning)");
+	}
+
+	_snwprintf(Text, Count,
+		L"%ls\n\n"
+		L"Duration: %ls\n"
+		L"Resolution: %ux%u\n"
+		L"Frame rate: %ls\n"
+		L"Codec: %ls%ls\n"
+		L"Audio: %ls%ls\n"
+		L"Dropped frames: %llu\n"
+		L"Dropped audio: %llu\n"
+		L"Size: %ls\n\n"
+		L"%ls",
+		PathFindFileNameW(Result->Path),
+		Duration,
+		Result->Width, Result->Height,
+		Fps,
+		Recording__VideoCodecName(Result->VideoCodec), ProfileSuffix,
+		AudioSources, AudioDetail,
+		(unsigned long long)Result->DroppedFrames,
+		(unsigned long long)Result->DroppedAudio,
+		Size,
+		ManifestLine);
+}
+
+static void Recording__DeleteFromSummary(HWND Window)
+{
+	if (gSummaryPath[0] == 0)
+	{
+		return;
+	}
+
+	WCHAR Text[600];
+	_snwprintf(Text, _countof(Text),
+		L"Delete this recording?\n\n%ls\n\nThis cannot be undone.",
+		gSummaryPath);
+	if (MessageBoxW(Window, Text, L"Delete Recording",
+		MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES)
+	{
+		return;
+	}
+
+	if (!DeleteFileW(gSummaryPath))
+	{
+		WCHAR Message[512];
+		_snwprintf(Message, _countof(Message),
+			L"Could not delete the recording.\n\nIf it is open in a player, close it and try again.\n\nError %u.",
+			GetLastError());
+		MessageBoxW(Window, Message, L"Delete Recording", MB_ICONERROR);
+		return;
+	}
+
+	if (gSummaryManifestPath[0] != 0)
+	{
+		DeleteFileW(gSummaryManifestPath);
+	}
+
+	SetDlgItemTextW(Window, ID_SUMMARY_TEXT, L"Recording deleted.");
+	EnableWindow(GetDlgItem(Window, ID_SUMMARY_OPEN), FALSE);
+	EnableWindow(GetDlgItem(Window, ID_SUMMARY_FOLDER), FALSE);
+	EnableWindow(GetDlgItem(Window, ID_SUMMARY_COPY), FALSE);
+	EnableWindow(GetDlgItem(Window, ID_SUMMARY_DELETE), FALSE);
+}
+
+static void Recording__OpenFromSummary(HWND Window)
+{
+	if (gSummaryPath[0] == 0)
+	{
+		return;
+	}
+	if ((INT_PTR)ShellExecuteW(Window, L"open", gSummaryPath, NULL, NULL, SW_SHOWNORMAL) <= 32)
+	{
+		MessageBoxW(Window, L"Could not open the recording.", L"CamStudio", MB_ICONWARNING);
+	}
+}
+
+static UINT Recording__GetWindowDpi(HWND Window)
+{
+	typedef UINT (WINAPI* GetDpiForWindowProc)(HWND);
+	static GetDpiForWindowProc Proc;
+	if (Proc == NULL)
+	{
+		Proc = (GetDpiForWindowProc)GetProcAddress(GetModuleHandleW(L"user32.dll"), "GetDpiForWindow");
+	}
+	UINT Dpi = Proc ? Proc(Window) : 0;
+	return Dpi != 0 ? Dpi : 96;
+}
+
+static int Recording__ScaleForDpi(HWND Window, int Value)
+{
+	return MulDiv(Value, (int)Recording__GetWindowDpi(Window), 96);
+}
+
+// Size the summary to its actual text at the current monitor DPI. Dialog
+// units alone made the window too tall at 200%, leaving a large empty area
+// above the buttons. Measure with the dialog font and lay the controls out in
+// pixels, then centre the finished window.
+static void Recording__LayoutSummary(HWND Window)
+{
+	HWND Text = GetDlgItem(Window, ID_SUMMARY_TEXT);
+	if (Text == NULL)
+	{
+		return;
+	}
+
+	HDC Dc = GetDC(Window);
+	if (Dc == NULL)
+	{
+		return;
+	}
+
+	HFONT Font = (HFONT)SendMessageW(Text, WM_GETFONT, 0, 0);
+	if (Font == NULL)
+	{
+		Font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+	}
+	HGDIOBJ OldFont = NULL;
+	if (Font != NULL)
+	{
+		OldFont = SelectObject(Dc, Font);
+	}
+
+	RECT TextRect = { 0, 0, 0, 0 };
+	DrawTextW(Dc, gSummaryText, -1, &TextRect, DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS);
+	int TextWidth = TextRect.right - TextRect.left;
+	int TextHeight = TextRect.bottom - TextRect.top;
+
+	int MaxTextWidth = Recording__ScaleForDpi(Window, 700);
+	if (TextWidth > MaxTextWidth)
+	{
+		TextRect = (RECT){ 0, 0, MaxTextWidth, 0 };
+		DrawTextW(Dc, gSummaryText, -1, &TextRect,
+			DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK);
+		TextWidth = TextRect.right - TextRect.left;
+		TextHeight = TextRect.bottom - TextRect.top;
+	}
+
+	if (OldFont != NULL)
+	{
+		SelectObject(Dc, OldFont);
+	}
+	ReleaseDC(Window, Dc);
+
+	if (TextWidth <= 0 || TextHeight <= 0)
+	{
+		return;
+	}
+
+	int Padding = Recording__ScaleForDpi(Window, 8);
+	int TextPad = Recording__ScaleForDpi(Window, 2);
+
+	// The button row keeps its template widths; only its position changes.
+	static const int ButtonIds[] =
+	{
+		ID_SUMMARY_OPEN,
+		ID_SUMMARY_FOLDER,
+		ID_SUMMARY_COPY,
+		ID_SUMMARY_DELETE,
+		IDCANCEL,
+	};
+
+	RECT ButtonRects[ARRAYSIZE(ButtonIds)];
+	for (size_t Index = 0; Index < ARRAYSIZE(ButtonIds); Index++)
+	{
+		HWND Button = GetDlgItem(Window, ButtonIds[Index]);
+		if (Button == NULL)
+		{
+			return;
+		}
+		GetWindowRect(Button, &ButtonRects[Index]);
+		MapWindowPoints(NULL, Window, (POINT*)&ButtonRects[Index], 2);
+	}
+	int ButtonHeight = ButtonRects[0].bottom - ButtonRects[0].top;
+	int ButtonRowLeft = ButtonRects[0].left;
+	int ButtonRowWidth = ButtonRects[ARRAYSIZE(ButtonRects) - 1].right - ButtonRowLeft;
+
+	int ClientWidth = max(TextWidth, ButtonRowWidth) + 2 * Padding;
+	int ClientHeight = Padding + TextHeight + TextPad + Padding + ButtonHeight + Padding;
+
+	RECT WindowRect;
+	RECT ClientRect;
+	GetWindowRect(Window, &WindowRect);
+	GetClientRect(Window, &ClientRect);
+	int FrameWidth = (WindowRect.right - WindowRect.left) - ClientRect.right;
+	int FrameHeight = (WindowRect.bottom - WindowRect.top) - ClientRect.bottom;
+	int WindowWidth = ClientWidth + FrameWidth;
+	int WindowHeight = ClientHeight + FrameHeight;
+
+	int X = 0;
+	int Y = 0;
+	MONITORINFO MonitorInfo = { .cbSize = sizeof(MonitorInfo) };
+	HMONITOR Monitor = MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST);
+	if (Monitor != NULL && GetMonitorInfoW(Monitor, &MonitorInfo))
+	{
+		int WorkWidth = MonitorInfo.rcWork.right - MonitorInfo.rcWork.left;
+		int WorkHeight = MonitorInfo.rcWork.bottom - MonitorInfo.rcWork.top;
+		X = MonitorInfo.rcWork.left + max(0, (WorkWidth - WindowWidth) / 2);
+		Y = MonitorInfo.rcWork.top + max(0, (WorkHeight - WindowHeight) / 2);
+	}
+
+	SetWindowPos(Window, NULL, X, Y, WindowWidth, WindowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+	SetWindowPos(Text, NULL, Padding, Padding, ClientWidth - 2 * Padding, TextHeight + TextPad,
+		SWP_NOZORDER | SWP_NOACTIVATE);
+
+	int RowX = Padding + max(0, (ClientWidth - 2 * Padding - ButtonRowWidth) / 2);
+	int RowY = ClientHeight - Padding - ButtonHeight;
+	for (size_t Index = 0; Index < ARRAYSIZE(ButtonIds); Index++)
+	{
+		HWND Button = GetDlgItem(Window, ButtonIds[Index]);
+		int Width = ButtonRects[Index].right - ButtonRects[Index].left;
+		SetWindowPos(Button, NULL,
+			RowX + (ButtonRects[Index].left - ButtonRowLeft), RowY, Width, ButtonHeight,
+			SWP_NOZORDER | SWP_NOACTIVATE);
+	}
+}
+
+static INT_PTR CALLBACK RecordingSummaryDialogProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
+{
+	(void)LParam;
+
+	switch (Message)
+	{
+	case WM_INITDIALOG:
+		SetDlgItemTextW(Window, ID_SUMMARY_TEXT, gSummaryText);
+		Recording__LayoutSummary(Window);
+		return TRUE;
+
+	case WM_COMMAND:
+		switch (LOWORD(WParam))
+		{
+		case ID_SUMMARY_OPEN:
+			Recording__OpenFromSummary(Window);
+			return TRUE;
+		case ID_SUMMARY_FOLDER:
+			if (gSummaryPath[0] != 0)
+			{
+				ShowFileInFolder(gSummaryPath);
+			}
+			return TRUE;
+		case ID_SUMMARY_COPY:
+			if (gSummaryPath[0] != 0 && !Config__CopyTextToClipboard(Window, gSummaryPath))
+			{
+				MessageBoxW(Window, L"Could not copy the path to the clipboard.", L"CamStudio", MB_ICONWARNING);
+			}
+			return TRUE;
+		case ID_SUMMARY_DELETE:
+			Recording__DeleteFromSummary(Window);
+			return TRUE;
+		case IDOK:
+		case IDCANCEL:
+			DestroyWindow(Window);
+			return TRUE;
+		}
+		break;
+
+	case WM_CLOSE:
+		DestroyWindow(Window);
+		return TRUE;
+
+	case WM_DESTROY:
+		if (gSummaryWindow == Window)
+		{
+			gSummaryWindow = NULL;
+		}
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void Recording__CloseSummary(void)
+{
+	if (gSummaryWindow != NULL && IsWindow(gSummaryWindow))
+	{
+		DestroyWindow(gSummaryWindow);
+	}
+	gSummaryWindow = NULL;
+}
+
+static void Recording__ShowSummary(const RecordingResult* Result, BOOL ManifestWritten)
+{
+	Recording__BuildSummaryText(Result, ManifestWritten, gSummaryText, _countof(gSummaryText));
+	StrCpyNW(gSummaryPath, Result->Path, _countof(gSummaryPath));
+	StrCpyNW(gSummaryManifestPath, Result->ManifestPath, _countof(gSummaryManifestPath));
+	Recording__CloseSummary();
+
+	BYTE __declspec(align(4)) Data[4096];
+	ZeroMemory(Data, sizeof(Data));
+
+	BYTE* End = Data + sizeof(Data);
+	BYTE* Ptr = Data;
+	DLGTEMPLATE* Dialog = (DLGTEMPLATE*)Ptr;
+	Ptr += sizeof(DLGTEMPLATE);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	*(WCHAR*)Ptr = 0;
+	Ptr += sizeof(WCHAR);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	*(WCHAR*)Ptr = 0;
+	Ptr += sizeof(WCHAR);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	{
+		const WCHAR Title[] = L"Recording Saved";
+		CopyMemory(Ptr, Title, sizeof(Title));
+		Ptr += sizeof(Title);
+	}
+
+	Ptr = Config__Align(Ptr, sizeof(WORD));
+	*(WORD*)Ptr = 9;
+	Ptr += sizeof(WORD);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	{
+		const WCHAR Font[] = L"Segoe UI";
+		CopyMemory(Ptr, Font, sizeof(Font));
+		Ptr += sizeof(Font);
+	}
+
+	int ItemCount = 0;
+	Ptr = Config__DoDialogItem(Ptr, "", ID_SUMMARY_TEXT, CONTROL_STATIC,
+		SS_LEFT | SS_NOPREFIX, 8, 8, 324, 108);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Open", ID_SUMMARY_OPEN, CONTROL_BUTTON,
+		WS_TABSTOP | BS_DEFPUSHBUTTON, 8, 126, 60, 14);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Show in folder", ID_SUMMARY_FOLDER, CONTROL_BUTTON,
+		WS_TABSTOP | BS_PUSHBUTTON, 72, 126, 68, 14);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Copy path", ID_SUMMARY_COPY, CONTROL_BUTTON,
+		WS_TABSTOP | BS_PUSHBUTTON, 144, 126, 60, 14);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Delete", ID_SUMMARY_DELETE, CONTROL_BUTTON,
+		WS_TABSTOP | BS_PUSHBUTTON, 208, 126, 56, 14);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Close", IDCANCEL, CONTROL_BUTTON,
+		WS_TABSTOP | BS_PUSHBUTTON, 268, 126, 64, 14);
+	ItemCount++;
+
+	*Dialog = (DLGTEMPLATE)
+	{
+		.style = DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU,
+		.dwExtendedStyle = WS_EX_APPWINDOW,
+		.cdit = ItemCount,
+		.cx = 340,
+		.cy = 148,
+	};
+
+	Assert(Ptr <= End);
+	gSummaryWindow = CreateDialogIndirectParamW(GetModuleHandleW(NULL),
+		(LPCDLGTEMPLATEW)Data, NULL, RecordingSummaryDialogProc, 0);
+	if (gSummaryWindow != NULL)
+	{
+		// WM_INITDIALOG has measured the text and sized the hidden window.
+		ShowWindow(gSummaryWindow, SW_SHOWNORMAL);
+		// Appear in front of the app the user just stopped, without staying
+		// always-on-top. The window is modeless, so nothing is blocked.
+		SetForegroundWindow(gSummaryWindow);
+		SetWindowPos(gSummaryWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+		SetWindowPos(gSummaryWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+	}
+}
+
+// A recovered file never had a normal stop, so its timestamps, duration and
+// settings are unknown. It still gets a manifest: path, size, hash and a
+// "recovered" result are enough to identify it later.
+static BOOL Recording__WriteRecoveredManifest(LPCWSTR Path)
+{
+	RecordingResult Result = { 0 };
+	StrCpyNW(Result.Path, Path, _countof(Result.Path));
+	Result.Result = L"recovered";
+	Recording__ReadFileSize(&Result);
+	return Recording__WriteManifest(&Result);
+}
+
 static void StartRecording(ID3D11Device* Device, HWND Window)
 {
 	CancelDelayedCapture();
+	Recording__CloseSummary();
 
 	if (!gCliOutputPath[0] && !EnsureOutputDirectoryExists(gConfig.OutputFolder))
 	{
@@ -1926,6 +3105,27 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	InterlockedExchange(&gVideoEncoderBusyCount, 0);
 	InterlockedExchange(&gVideoFrameEncodeBusyCount, 0);
 	InterlockedExchange(&gVideoUpdateEncodeBusyCount, 0);
+
+	// Snapshot the session now. Settings cannot change mid-recording, and the
+	// manifest must describe the encoder that was actually started.
+	ZeroMemory(&gRecordingSession, sizeof(gRecordingSession));
+	gRecordingSession.CaptureMode = gRecordingCaptureMode != 0 ? gRecordingCaptureMode : HOT_RECORD_MONITOR;
+	gRecordingSession.VideoCodec = gConfig.VideoCodec;
+	gRecordingSession.VideoProfile = gConfig.VideoProfile;
+	gRecordingSession.HardwareEncoder = gConfig.HardwareEncoder;
+	gRecordingSession.Fragmented = OutputUsesFragmentedContainer();
+	gRecordingSession.SystemAudio = StartedSystemAudio;
+	gRecordingSession.Microphone = StartedMicrophone;
+	gRecordingSession.AudioCodec = gConfig.AudioCodec;
+	gRecordingSession.AudioChannels = gConfig.AudioChannels;
+	gRecordingSession.AudioSampleRate = gConfig.AudioSamplerate;
+	GetSystemTimePreciseAsFileTime(&gRecordingSession.StartedAt);
+	gRecordingSession.HaveStartedAt = TRUE;
+
+	gRecordingHaveEndUtc = FALSE;
+	gRecordingSystemAudioOverflow = 0;
+	gRecordingMicAudioOverflow = 0;
+
 	LARGE_INTEGER RecordingStartTime;
 	QueryPerformanceCounter(&RecordingStartTime);
 	gRecordingStartTime = RecordingStartTime.QuadPart;
@@ -1989,6 +3189,11 @@ static void StopRecording(void)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.begin");
 #endif
+	// The summary and manifest report the wall-clock window as well as the
+	// file timeline; capture it before any stop work can take seconds.
+	GetSystemTimePreciseAsFileTime(&gRecordingEndUtc);
+	gRecordingHaveEndUtc = TRUE;
+
 	BOOL WasPaused = gRecordingPaused;
 	if (WasPaused)
 	{
@@ -1998,6 +3203,8 @@ static void StopRecording(void)
 		gRecordingPauseStartTime = 0;
 		gRecordingPaused = FALSE;
 	}
+
+	BOOL SavedWithFinalName = FALSE;
 
 	gRecording = FALSE;
 	gRecordingStartTime = 0;
@@ -2089,6 +3296,12 @@ static void StopRecording(void)
 	WriteCaptureDiagnosticsSidecar();
 	AppendStopTrace(L"stop.diag_done");
 #endif
+	// Capture ring drops are zeroed when the clients stop. Keep them for the
+	// summary and manifest; the clients are still alive here.
+	gRecordingSystemAudioOverflow = gAudio.RecordClient
+		? atomic_load_explicit(&gAudio.OverflowCount, memory_order_relaxed) : 0;
+	gRecordingMicAudioOverflow = gMicAudio.RecordClient
+		? atomic_load_explicit(&gMicAudio.OverflowCount, memory_order_relaxed) : 0;
 	// Only tear down the audio clients if we actually own them. A timed-out
 	// acquire means the audio thread is still inside them; touching them then
 	// would be a use-after-free, so the recording is abandoned instead.
@@ -2189,6 +3402,7 @@ static void StopRecording(void)
 		}
 		else if (Finalized && Renamed)
 		{
+			SavedWithFinalName = TRUE;
 			if (InterlockedCompareExchange(&gRecordingEncoderStalled, 0, 0) != 0)
 			{
 				NoteRecordingProblem();
@@ -2266,6 +3480,24 @@ static void StopRecording(void)
 	if (gConfig.OpenFolder && gRecordingPath[0])
 	{
 		ShowFileInFolder(gRecordingPath);
+	}
+
+	if (SavedWithFinalName)
+	{
+		BOOL StoppedEarly = WriteFailed ||
+			InterlockedCompareExchange(&gRecordingEncoderStalled, 0, 0) != 0;
+		Recording__FillResult(&gRecordingResult, StoppedEarly);
+		BOOL ManifestWritten = Recording__WriteManifest(&gRecordingResult);
+		if (!ManifestWritten)
+		{
+			Recording__WarnManifestFailure(&gRecordingResult);
+		}
+		// Interactive normal saves only. A CLI one-shot gets the manifest and
+		// exits; an app shutdown or an early stop keeps the existing warnings.
+		if (!gCliOneShot && !gAppClosing && !StoppedEarly)
+		{
+			Recording__ShowSummary(&gRecordingResult, ManifestWritten);
+		}
 	}
 
 	SetWindowPos(gWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
@@ -2697,6 +3929,7 @@ static void ShowStartDelayOverlay(DWORD Hotkey)
 static void ExecuteCaptureHotkey(DWORD Hotkey)
 {
 	gRecordingStarted = TRUE;
+	gRecordingCaptureMode = Hotkey;
 	if (Hotkey == HOT_RECORD_WINDOW)
 	{
 		CaptureWindow();
@@ -2819,6 +4052,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 	}
 	else if (Message == WM_DESTROY)
 	{
+		gAppClosing = TRUE;
 		CancelDelayedCapture();
 		if (gRecording)
 		{
@@ -4299,6 +5533,15 @@ static void RecoverStaleRecordings(void)
 			continue;
 		}
 
+		// A recovered recording still gets a manifest. Session values are
+		// unknown, so only path, size, hash and result are filled in.
+		if (!Recording__WriteRecoveredManifest(Target))
+		{
+			WCHAR ManifestNote[MAX_PATH + 64];
+			StrFormat(ManifestNote, L"manifest not written  %ls", Target);
+			AppendRecoveryLog(Folder, ManifestNote);
+		}
+
 		RecoveredTotal++;
 		if (RecoveredListed < RECOVERY_MAX_REPORT)
 		{
@@ -4580,6 +5823,11 @@ void WinMainCRTStartup()
 			ExitProcess(gExitCode);
 		}
 		Assert(Result > 0);
+
+		if (gSummaryWindow != NULL && IsDialogMessageW(gSummaryWindow, &Message))
+		{
+			continue;
+		}
 
 		TranslateMessage(&Message);
 		DispatchMessageW(&Message);

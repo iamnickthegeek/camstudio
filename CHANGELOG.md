@@ -1,6 +1,15 @@
 Changelog
 =========
 
+##### Unreleased (3.4 development)
+ * add a post-recording summary (C3): after an interactive stop, a modeless window shows duration, resolution, frame rate, codec, audio sources, dropped frames, dropped audio and size, with Open, Show in folder, Copy path and Delete (confirmed); it never appears for a CLI one-shot or a headless run and does not block one; the window measures its own text and sizes itself at the current monitor DPI, so 4K and 1080p layouts stay tight
+ * add a JSON manifest (C4) beside every finished recording as `<name>.mp4.json`: schema version, app version, path, size, SHA-256 of the final file, ISO-8601 UTC start/end, duration, paused time, capture mode, actual video settings and drops, actual audio settings and drops, hardware-encoder and fragmented-container flags, and a result; UTF-8, lowercase hex, written atomically with a temporary file and `MoveFileExW`
+ * hash the final `.mp4` with the Windows BCrypt SHA-256 API in streaming chunks, never the `.tmp`; verify with `certutil -hashfile <file> SHA256`
+ * a manifest write failure leaves the recording saved, warns quietly (tray balloon, or stderr for CLI) and keeps CLI exit code 0; the summary says the manifest was not written
+ * recovered `.tmp.mp4` files get a manifest with `result: "recovered"` and null session values; path, size and hash are filled in
+ * document the schema in `docs/recording-manifest.md` and the validation record with screenshots in `docs/2026-11-30-c3-c4-validation.md`
+ * tests: 5-minute 1080p60 mic+system, 8-second video-only, CLI one-shot, manifest write failure, recovery after a kill, CLI exit codes 0/1/2 and no new network calls
+
 ##### 2026.11.27 (3.3.0)
  * version 3.3.0: smoother capture under load, steadier audio sync, and safer defaults
  * adaptive governor: count real drops (encoder refusals and frame-limit skips beyond the chosen rate), recover proportionally, reset the window on a rate change and log the chosen rate; a deliberate fps cap is no longer mistaken for overload, so a 30 fps cap on a 60 Hz desktop still records 30 fps
