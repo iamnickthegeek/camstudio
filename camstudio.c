@@ -13,6 +13,7 @@
 #include <windowsx.h>
 #include <stdlib.h>
 #include <stdarg.h>
+#include <string.h>
 #include <bcrypt.h>
 
 #pragma comment (lib, "ntdll")
@@ -41,6 +42,7 @@
 #pragma comment (lib, "CoreMessaging")
 #pragma comment (lib, "winhttp")
 #pragma comment (lib, "bcrypt")
+#pragma comment (lib, "advapi32")
 
 #if defined(_M_AMD64)
 // this is needed to be able to use Nvidia Media Foundation encoders on Optimus systems
@@ -60,6 +62,15 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define ID_SUMMARY_FOLDER      2002
 #define ID_SUMMARY_COPY        2003
 #define ID_SUMMARY_DELETE      2004
+
+// C5 diagnostic report completion window and folder-picker checkbox. The
+// report itself is a folder, created only by the explicit tray action.
+#define ID_REPORT_TEXT         2300
+#define ID_REPORT_OPEN         2301
+#define REPORT_PICKER_INCLUDE_PATHS 2302
+#define REPORT_MAX_FILE_BYTES  (2ULL * 1024ULL * 1024ULL)
+#define REPORT_MAX_TOTAL_BYTES (6ULL * 1024ULL * 1024ULL)
+#define REPORT_MAX_DIAG_FILES  64
 
 #define CAMSTUDIO_AUDIO_CAPTURE_TIMER    1
 #define CAMSTUDIO_AUDIO_CAPTURE_INTERVAL 50 // msec
@@ -83,6 +94,7 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define CMD_SETTINGS 3
 #define CMD_DONATE   4
 #define CMD_PREFLIGHT 5
+#define CMD_CREATE_REPORT 6
 
 // C1 pre-flight panel. The panel is idle-time only: its audio preview devices
 // are opened while it is visible and closed before any recording starts.
@@ -3092,6 +3104,1879 @@ static BOOL Recording__WriteRecoveredManifest(LPCWSTR Path)
 	Recording__ReadFileSize(&Result);
 	return Recording__WriteManifest(&Result);
 }
+
+// ---------------------------------------------------------------------------
+// C5 local diagnostic report
+//
+// A manual tray action builds a folder with the app and system details plus
+// the tail of the opt-in diagnostics. It never uploads anything, never copies
+// recording content and never changes a setting. The folder is built in a
+// temporary sibling and renamed into place, so a failure leaves no half report.
+// ---------------------------------------------------------------------------
+
+typedef struct
+{
+	WCHAR Name[MAX_PATH];
+	FILETIME WriteTime;
+	UINT64 Size;
+} ReportDiagFile;
+
+typedef struct
+{
+	BOOL DiagnosticsOn;
+	UINT FileCount;
+	UINT TruncatedCount;
+	UINT SkippedCount;
+	UINT64 Bytes;
+	BOOL TotalCapReached;
+} ReportDiagStats;
+
+typedef struct
+{
+	WCHAR Name[128];
+	UINT VendorId;
+	UINT DeviceId;
+	UINT SubSysId;
+	UINT64 DedicatedVideoMemory;
+	WCHAR Driver[64];
+	BOOL Software;
+	BOOL Selected;
+} ReportAdapter;
+
+typedef struct
+{
+	WCHAR Items[8][MAX_PATH];
+	UINT Count;
+} ReportSensitive;
+
+typedef struct
+{
+	char Text[1024];
+	size_t Length;
+} ReportToken;
+
+typedef struct
+{
+	WCHAR LocalTime[64];
+	WCHAR UtcTime[64];
+	BOOL IncludePaths;
+	ReportAdapter Adapters[8];
+	UINT AdapterCount;
+	ReportDiagStats Diag;
+	UINT64 TotalBytes;
+} ReportContext;
+
+static HWND gReportWindow;
+static WCHAR gReportText[2048];
+static WCHAR gReportFolder[MAX_PATH];
+
+static void Report__Append(WCHAR* Out, size_t Count, LPCWSTR Format, ...)
+{
+	size_t Length = wcslen(Out);
+	if (Length >= Count)
+	{
+		return;
+	}
+	va_list Args;
+	va_start(Args, Format);
+	_vsnwprintf(Out + Length, Count - Length, Format, Args);
+	va_end(Args);
+	Out[Count - 1] = 0;
+}
+
+static LPCWSTR Report__OnOff(BOOL Value)
+{
+	return Value ? L"on" : L"off";
+}
+
+static LPCWSTR Report__PresetName(DWORD Preset)
+{
+	switch (Preset)
+	{
+	case CONFIG_PRESET_PERFORMANCE: return L"Performance";
+	case CONFIG_PRESET_QUALITY:     return L"Quality";
+	case CONFIG_PRESET_BALANCED:
+	default:                        return L"Balanced";
+	}
+}
+
+static LPCWSTR Report__GitLabel(void)
+{
+#if defined(CAMSTUDIO_GIT_INFO)
+	static const WCHAR Label[] = L"" CAMSTUDIO_GIT_INFO;
+	return Label;
+#else
+	return L"unknown";
+#endif
+}
+
+static void Report__FormatTimestamp(const SYSTEMTIME* Time, WCHAR* Out, size_t Count)
+{
+	_snwprintf_s(Out, Count, _TRUNCATE, L"%04u-%02u-%02u %02u:%02u:%02u",
+		Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond);
+}
+
+static void Report__FormatBytes(UINT64 Bytes, WCHAR* Out, size_t Count)
+{
+	if (Bytes >= 1024ULL * 1024ULL * 1024ULL)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%.2f GB", (double)Bytes / (1024.0 * 1024.0 * 1024.0));
+	}
+	else if (Bytes >= 1024ULL * 1024ULL)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%.1f MB", (double)Bytes / (1024.0 * 1024.0));
+	}
+	else if (Bytes >= 1024ULL)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%.1f KB", (double)Bytes / 1024.0);
+	}
+	else
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%llu bytes", (unsigned long long)Bytes);
+	}
+}
+
+// RtlGetVersion, not GetVersionEx: the manifest and the app do not run under a
+// compatibility shim and the report should show the real Windows build.
+static void Report__GetWindowsVersion(WCHAR* Out, size_t Count)
+{
+	typedef LONG (WINAPI* RtlGetVersionFn)(OSVERSIONINFOW*);
+	RtlGetVersionFn GetVersion = (RtlGetVersionFn)(void*)GetProcAddress(
+		GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion");
+	OSVERSIONINFOW Info = { .dwOSVersionInfoSize = sizeof(Info) };
+	if (GetVersion == NULL || GetVersion(&Info) != 0)
+	{
+		StrCpyNW(Out, L"unknown", (int)Count);
+		return;
+	}
+
+	WCHAR DisplayVersion[64] = L"";
+	DWORD DisplaySize = sizeof(DisplayVersion);
+	DWORD DisplayType = 0;
+	RegGetValueW(HKEY_LOCAL_MACHINE,
+		L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", L"DisplayVersion",
+		RRF_RT_REG_SZ, &DisplayType, DisplayVersion, &DisplaySize);
+
+	LPCWSTR Name = L"Windows";
+	if (Info.dwMajorVersion >= 10)
+	{
+		Name = Info.dwBuildNumber >= 22000 ? L"Windows 11" : L"Windows 10";
+	}
+	_snwprintf_s(Out, Count, _TRUNCATE, L"%ls%ls%ls (%lu.%lu.%lu)",
+		Name,
+		DisplayVersion[0] ? L" " : L"",
+		DisplayVersion,
+		Info.dwMajorVersion, Info.dwMinorVersion, Info.dwBuildNumber);
+}
+
+static LPCWSTR Report__ArchitectureName(WORD Architecture)
+{
+	switch (Architecture)
+	{
+	case PROCESSOR_ARCHITECTURE_AMD64: return L"x64";
+	case PROCESSOR_ARCHITECTURE_ARM64: return L"arm64";
+	case PROCESSOR_ARCHITECTURE_INTEL: return L"x86";
+	default:                           return L"unknown";
+	}
+}
+
+static LPCWSTR Report__AppArchitecture(void)
+{
+#if defined(_M_AMD64)
+	return L"x64";
+#elif defined(_M_ARM64)
+	return L"arm64";
+#elif defined(_M_IX86)
+	return L"x86";
+#else
+	return L"unknown";
+#endif
+}
+
+static void Report__GetDisplayInfo(WCHAR* Out, size_t Count)
+{
+	typedef UINT (WINAPI* GetDpiForSystemFn)(void);
+	GetDpiForSystemFn GetDpi = (GetDpiForSystemFn)(void*)GetProcAddress(
+		GetModuleHandleW(L"user32.dll"), "GetDpiForSystem");
+	UINT Dpi = GetDpi ? GetDpi() : 96;
+	if (Dpi == 0)
+	{
+		Dpi = 96;
+	}
+
+	DEVMODEW Mode = { .dmSize = sizeof(Mode) };
+	if (EnumDisplaySettingsW(NULL, ENUM_CURRENT_SETTINGS, &Mode))
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%lux%lu @ %lu Hz; system DPI %u (%u%%)",
+			Mode.dmPelsWidth, Mode.dmPelsHeight, Mode.dmDisplayFrequency,
+			Dpi, (Dpi * 100u) / 96u);
+	}
+	else
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"unknown; system DPI %u (%u%%)",
+			Dpi, (Dpi * 100u) / 96u);
+	}
+}
+
+static LPCWSTR Report__VendorName(UINT VendorId)
+{
+	switch (VendorId)
+	{
+	case 0x8086: return L"Intel";
+	case 0x10DE: return L"NVIDIA";
+	case 0x1002: return L"AMD";
+	case 0x1414: return L"Microsoft";
+	default:     return L"unknown";
+	}
+}
+
+static void Report__FormatDriverVersion(IDXGIAdapter* Adapter, UINT VendorId, UINT DeviceId,
+	UINT SubSysId, WCHAR* Out, size_t Count)
+{
+	// DXGI has no driver-version field. CheckInterfaceSupport returns the UMD
+	// version for the D3D11 device interface, which is the display driver
+	// version shown by the vendor tools. Some drivers refuse it, so fall back
+	// to the display-class registry key that the driver installer writes.
+	LARGE_INTEGER Version = { 0 };
+	if (SUCCEEDED(IDXGIAdapter_CheckInterfaceSupport(Adapter, &IID_ID3D11Device, &Version)))
+	{
+		unsigned Major = (unsigned)((Version.HighPart >> 16) & 0xFFFF);
+		unsigned Minor = (unsigned)(Version.HighPart & 0xFFFF);
+		unsigned Build = (unsigned)((Version.LowPart >> 16) & 0xFFFF);
+		unsigned Revision = (unsigned)(Version.LowPart & 0xFFFF);
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%u.%u.%u.%u", Major, Minor, Build, Revision);
+		return;
+	}
+
+	HKEY ClassKey = NULL;
+	if (RegOpenKeyExW(HKEY_LOCAL_MACHINE,
+		L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}",
+		0, KEY_READ, &ClassKey) != ERROR_SUCCESS)
+	{
+		StrCpyNW(Out, L"unknown", (int)Count);
+		return;
+	}
+
+	WCHAR Target[64];
+	_snwprintf_s(Target, _countof(Target), _TRUNCATE,
+		L"PCI\\VEN_%04X&DEV_%04X&SUBSYS_%08X", VendorId, DeviceId, SubSysId);
+	size_t TargetLength = wcslen(Target);
+
+	BOOL Found = FALSE;
+	for (DWORD Index = 0; !Found; Index++)
+	{
+		WCHAR SubKeyName[64];
+		DWORD NameLength = _countof(SubKeyName);
+		if (RegEnumKeyExW(ClassKey, Index, SubKeyName, &NameLength, NULL, NULL, NULL, NULL) != ERROR_SUCCESS)
+		{
+			break;
+		}
+
+		HKEY SubKey = NULL;
+		if (RegOpenKeyExW(ClassKey, SubKeyName, 0, KEY_READ, &SubKey) != ERROR_SUCCESS)
+		{
+			continue;
+		}
+
+		WCHAR Matching[256] = L"";
+		DWORD MatchingSize = sizeof(Matching);
+		DWORD Type = 0;
+		if (RegGetValueW(SubKey, NULL, L"MatchingDeviceId", RRF_RT_REG_SZ, &Type,
+			Matching, &MatchingSize) == ERROR_SUCCESS &&
+			_wcsnicmp(Matching, Target, TargetLength) == 0)
+		{
+			WCHAR Driver[64] = L"";
+			DWORD DriverSize = sizeof(Driver);
+			if (RegGetValueW(SubKey, NULL, L"DriverVersion", RRF_RT_REG_SZ, &Type,
+				Driver, &DriverSize) == ERROR_SUCCESS && Driver[0] != 0)
+			{
+				StrCpyNW(Out, Driver, (int)Count);
+				Found = TRUE;
+			}
+		}
+		RegCloseKey(SubKey);
+	}
+	RegCloseKey(ClassKey);
+
+	if (!Found)
+	{
+		StrCpyNW(Out, L"unknown", (int)Count);
+	}
+}
+
+static BOOL Report__SelectedAdapterLuid(LUID* Luid)
+{
+	if (!gConfig.HardwareEncoder)
+	{
+		return FALSE;
+	}
+
+	BOOL Found = FALSE;
+	IDXGIFactory* Factory = NULL;
+	if (SUCCEEDED(CreateDXGIFactory(&IID_IDXGIFactory, (void**)&Factory)))
+	{
+		IDXGIFactory6* Factory6 = NULL;
+		if (SUCCEEDED(IDXGIFactory_QueryInterface(Factory, &IID_IDXGIFactory6, (void**)&Factory6)))
+		{
+			IDXGIAdapter* Adapter = NULL;
+			DXGI_GPU_PREFERENCE Preference = gConfig.HardwarePreferIntegrated
+				? DXGI_GPU_PREFERENCE_MINIMUM_POWER
+				: DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE;
+			if (SUCCEEDED(IDXGIFactory6_EnumAdapterByGpuPreference(Factory6, 0, Preference,
+				&IID_IDXGIAdapter, &Adapter)))
+			{
+				DXGI_ADAPTER_DESC Desc;
+				if (SUCCEEDED(IDXGIAdapter_GetDesc(Adapter, &Desc)))
+				{
+					*Luid = Desc.AdapterLuid;
+					Found = TRUE;
+				}
+				IDXGIAdapter_Release(Adapter);
+			}
+			IDXGIFactory6_Release(Factory6);
+		}
+		IDXGIFactory_Release(Factory);
+	}
+	return Found;
+}
+
+static UINT Report__CollectAdapters(ReportAdapter* List, UINT Max)
+{
+	UINT Count = 0;
+	LUID Selected = { 0 };
+	BOOL HaveSelected = Report__SelectedAdapterLuid(&Selected);
+
+	IDXGIFactory1* Factory = NULL;
+	if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void**)&Factory)))
+	{
+		return 0;
+	}
+
+	for (UINT Index = 0; Index < Max; Index++)
+	{
+		IDXGIAdapter1* Adapter = NULL;
+		if (IDXGIFactory1_EnumAdapters1(Factory, Index, &Adapter) == DXGI_ERROR_NOT_FOUND)
+		{
+			break;
+		}
+		if (Adapter == NULL)
+		{
+			break;
+		}
+
+		DXGI_ADAPTER_DESC1 Desc;
+		if (SUCCEEDED(IDXGIAdapter1_GetDesc1(Adapter, &Desc)))
+		{
+			ReportAdapter* Item = &List[Count++];
+			ZeroMemory(Item, sizeof(*Item));
+			StrCpyNW(Item->Name, Desc.Description, _countof(Item->Name));
+			Item->VendorId = Desc.VendorId;
+			Item->DeviceId = Desc.DeviceId;
+			Item->SubSysId = Desc.SubSysId;
+			Item->DedicatedVideoMemory = Desc.DedicatedVideoMemory;
+			Item->Software = (Desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0;
+			Item->Selected = HaveSelected
+				&& Desc.AdapterLuid.LowPart == Selected.LowPart
+				&& Desc.AdapterLuid.HighPart == Selected.HighPart;
+			Report__FormatDriverVersion((IDXGIAdapter*)Adapter, Desc.VendorId, Desc.DeviceId,
+				Desc.SubSysId, Item->Driver, _countof(Item->Driver));
+		}
+		IDXGIAdapter1_Release(Adapter);
+	}
+
+	IDXGIFactory1_Release(Factory);
+	return Count;
+}
+
+static void Report__AddSensitive(ReportSensitive* Sensitive, LPCWSTR Value)
+{
+	if (Value == NULL || Value[0] == 0 || Sensitive->Count >= _countof(Sensitive->Items))
+	{
+		return;
+	}
+	// A very short name would match ordinary words in a log. Full paths,
+	// device ids and the computer name are the values that matter here.
+	if (wcslen(Value) < 4)
+	{
+		return;
+	}
+	StrCpyNW(Sensitive->Items[Sensitive->Count], Value, _countof(Sensitive->Items[0]));
+	Sensitive->Count++;
+}
+
+static void Report__BuildSensitive(ReportSensitive* Sensitive)
+{
+	ZeroMemory(Sensitive, sizeof(*Sensitive));
+	Report__AddSensitive(Sensitive, gConfig.OutputFolder);
+	Report__AddSensitive(Sensitive, gConfigPath);
+	Report__AddSensitive(Sensitive, gConfig.MicrophoneDeviceId);
+
+	LPWSTR Profile = NULL;
+	if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Profile, KF_FLAG_DEFAULT, NULL, &Profile)))
+	{
+		Report__AddSensitive(Sensitive, Profile);
+		CoTaskMemFree(Profile);
+	}
+
+	WCHAR ExePath[MAX_PATH];
+	DWORD ExeLength = GetModuleFileNameW(NULL, ExePath, _countof(ExePath));
+	if (ExeLength > 0 && ExeLength < _countof(ExePath) && PathRemoveFileSpecW(ExePath))
+	{
+		Report__AddSensitive(Sensitive, ExePath);
+	}
+
+	WCHAR Computer[128];
+	DWORD ComputerLength = _countof(Computer);
+	if (GetComputerNameW(Computer, &ComputerLength))
+	{
+		Report__AddSensitive(Sensitive, Computer);
+	}
+}
+
+static UINT Report__BuildTokens(const ReportSensitive* Sensitive, ReportToken* Tokens, UINT Max)
+{
+	UINT Count = 0;
+	for (UINT Index = 0; Index < Sensitive->Count && Count < Max; Index++)
+	{
+		int Length = WideCharToMultiByte(CP_UTF8, 0, Sensitive->Items[Index], -1,
+			Tokens[Count].Text, (int)sizeof(Tokens[Count].Text), NULL, NULL);
+		if (Length > 1)
+		{
+			Tokens[Count].Length = (size_t)(Length - 1);
+			Count++;
+		}
+	}
+
+	// Longest first: an output folder inside a profile path is redacted as one
+	// value rather than leaving a fragment behind.
+	for (UINT Index = 1; Index < Count; Index++)
+	{
+		ReportToken Item = Tokens[Index];
+		int Position = (int)Index - 1;
+		while (Position >= 0 && Tokens[Position].Length < Item.Length)
+		{
+			Tokens[Position + 1] = Tokens[Position];
+			Position--;
+		}
+		Tokens[Position + 1] = Item;
+	}
+	return Count;
+}
+
+static char* Report__RedactBytes(const char* Data, size_t Length,
+	const ReportToken* Tokens, UINT TokenCount)
+{
+	size_t Capacity = Length * 4 + 64;
+	char* Out = (char*)malloc(Capacity);
+	if (Out == NULL)
+	{
+		return NULL;
+	}
+
+	size_t Read = 0;
+	size_t Write = 0;
+	while (Read < Length)
+	{
+		BOOL Matched = FALSE;
+		for (UINT Index = 0; Index < TokenCount; Index++)
+		{
+			size_t TokenLength = Tokens[Index].Length;
+			if (TokenLength > 0 && Read + TokenLength <= Length &&
+				_strnicmp(Data + Read, Tokens[Index].Text, TokenLength) == 0)
+			{
+				static const char Marker[] = "[redacted]";
+				size_t MarkerLength = sizeof(Marker) - 1;
+				if (Write + MarkerLength + 1 > Capacity)
+				{
+					free(Out);
+					return NULL;
+				}
+				memcpy(Out + Write, Marker, MarkerLength);
+				Write += MarkerLength;
+				Read += TokenLength;
+				Matched = TRUE;
+				break;
+			}
+		}
+		if (!Matched)
+		{
+			if (Write + 1 >= Capacity)
+			{
+				free(Out);
+				return NULL;
+			}
+			Out[Write++] = Data[Read++];
+		}
+	}
+	Out[Write] = 0;
+	return Out;
+}
+
+static BOOL Report__JoinPath(WCHAR* Out, size_t Count, LPCWSTR Folder, LPCWSTR Name)
+{
+	StrCpyNW(Out, Folder, (int)Count);
+	return PathAppendW(Out, Name) != FALSE;
+}
+
+static BOOL Report__WriteTextFile(LPCWSTR Path, LPCWSTR Text, DWORD* Error)
+{
+	int Length = WideCharToMultiByte(CP_UTF8, 0, Text, -1, NULL, 0, NULL, NULL);
+	if (Length <= 1)
+	{
+		*Error = ERROR_INVALID_DATA;
+		return FALSE;
+	}
+	Length -= 1;
+
+	char* Utf8 = (char*)malloc((size_t)Length + 1);
+	if (Utf8 == NULL)
+	{
+		*Error = ERROR_NOT_ENOUGH_MEMORY;
+		return FALSE;
+	}
+	if (WideCharToMultiByte(CP_UTF8, 0, Text, -1, Utf8, Length + 1, NULL, NULL) <= 0)
+	{
+		free(Utf8);
+		*Error = ERROR_INVALID_DATA;
+		return FALSE;
+	}
+
+	HANDLE File = CreateFileW(Path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, NULL);
+	if (File == INVALID_HANDLE_VALUE)
+	{
+		*Error = GetLastError();
+		free(Utf8);
+		return FALSE;
+	}
+
+	BOOL Ok = TRUE;
+	static const BYTE Bom[] = { 0xEF, 0xBB, 0xBF };
+	DWORD Written = 0;
+	if (!WriteFile(File, Bom, sizeof(Bom), &Written, NULL))
+	{
+		*Error = GetLastError();
+		Ok = FALSE;
+	}
+	else if (!WriteFile(File, Utf8, (DWORD)Length, &Written, NULL))
+	{
+		*Error = GetLastError();
+		Ok = FALSE;
+	}
+	else if (!FlushFileBuffers(File))
+	{
+		*Error = GetLastError();
+		Ok = FALSE;
+	}
+
+	CloseHandle(File);
+	free(Utf8);
+	return Ok;
+}
+
+static BOOL Report__CopyTail(LPCWSTR Source, LPCWSTR Dest, UINT64 MaxBytes,
+	const ReportToken* Tokens, UINT TokenCount, UINT64* WrittenOut, BOOL* TruncatedOut)
+{
+	*WrittenOut = 0;
+	*TruncatedOut = FALSE;
+
+	HANDLE Input = CreateFileW(Source, GENERIC_READ,
+		FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+		OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+	if (Input == INVALID_HANDLE_VALUE)
+	{
+		return FALSE;
+	}
+
+	LARGE_INTEGER Size;
+	if (!GetFileSizeEx(Input, &Size))
+	{
+		CloseHandle(Input);
+		return FALSE;
+	}
+
+	UINT64 Total = (UINT64)Size.QuadPart;
+	UINT64 Start = Total > MaxBytes ? Total - MaxBytes : 0;
+	LARGE_INTEGER Position = { .QuadPart = (LONGLONG)Start };
+	if (!SetFilePointerEx(Input, Position, NULL, FILE_BEGIN))
+	{
+		CloseHandle(Input);
+		return FALSE;
+	}
+
+	size_t Want = (size_t)(Total - Start);
+	char* Buffer = (char*)malloc(Want + 1);
+	if (Buffer == NULL)
+	{
+		CloseHandle(Input);
+		return FALSE;
+	}
+
+	size_t Received = 0;
+	while (Received < Want)
+	{
+		DWORD Chunk = 0;
+		DWORD Ask = (DWORD)min(Want - Received, (size_t)(1024 * 1024));
+		if (!ReadFile(Input, Buffer + Received, Ask, &Chunk, NULL) || Chunk == 0)
+		{
+			break;
+		}
+		Received += Chunk;
+	}
+	CloseHandle(Input);
+	Buffer[Received] = 0;
+
+	size_t Length = Received;
+	if (Start > 0)
+	{
+		*TruncatedOut = TRUE;
+		// Start at a line boundary so the first line is not a fragment.
+		char* Newline = (char*)memchr(Buffer, '\n', Length);
+		if (Newline != NULL)
+		{
+			size_t Skip = (size_t)(Newline - Buffer) + 1;
+			memmove(Buffer, Buffer + Skip, Length - Skip);
+			Length -= Skip;
+		}
+	}
+
+	char* Redacted = Report__RedactBytes(Buffer, Length, Tokens, TokenCount);
+	free(Buffer);
+	if (Redacted == NULL)
+	{
+		return FALSE;
+	}
+
+	WCHAR Marker[256] = L"";
+	if (*TruncatedOut)
+	{
+		_snwprintf_s(Marker, _countof(Marker), _TRUNCATE,
+			L"[truncated: showing the last %llu of %llu bytes]\r\n",
+			(unsigned long long)Length, (unsigned long long)Total);
+	}
+	char MarkerUtf8[512] = "";
+	int MarkerLength = 0;
+	if (Marker[0] != 0)
+	{
+		MarkerLength = WideCharToMultiByte(CP_UTF8, 0, Marker, -1,
+			MarkerUtf8, sizeof(MarkerUtf8), NULL, NULL) - 1;
+		if (MarkerLength < 0)
+		{
+			MarkerLength = 0;
+		}
+	}
+
+	HANDLE Output = CreateFileW(Dest, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+		FILE_ATTRIBUTE_NORMAL, NULL);
+	if (Output == INVALID_HANDLE_VALUE)
+	{
+		free(Redacted);
+		return FALSE;
+	}
+
+	BOOL Ok = TRUE;
+	DWORD Written = 0;
+	if (MarkerLength > 0 && !WriteFile(Output, MarkerUtf8, (DWORD)MarkerLength, &Written, NULL))
+	{
+		Ok = FALSE;
+	}
+	if (Ok && Length > 0 && !WriteFile(Output, Redacted, (DWORD)Length, &Written, NULL))
+	{
+		Ok = FALSE;
+	}
+	if (Ok && (Length == 0 || Redacted[Length - 1] != '\n'))
+	{
+		if (!WriteFile(Output, "\r\n", 2, &Written, NULL))
+		{
+			Ok = FALSE;
+		}
+	}
+	if (Ok && !FlushFileBuffers(Output))
+	{
+		Ok = FALSE;
+	}
+	CloseHandle(Output);
+
+	*WrittenOut = (UINT64)MarkerLength + (UINT64)Length;
+	free(Redacted);
+	return Ok;
+}
+
+static UINT Report__CollectSidecars(ReportDiagFile* Files, UINT Max)
+{
+	UINT Count = 0;
+	static const LPCWSTR Patterns[] = { L"*.mp4.stoptrace.txt", L"*.mp4.diag.txt" };
+
+	for (size_t PatternIndex = 0; PatternIndex < _countof(Patterns); PatternIndex++)
+	{
+		WCHAR Search[MAX_PATH];
+		StrCpyNW(Search, gConfig.OutputFolder, _countof(Search));
+		if (!PathAppendW(Search, Patterns[PatternIndex]))
+		{
+			continue;
+		}
+
+		WIN32_FIND_DATAW Data;
+		HANDLE Find = FindFirstFileW(Search, &Data);
+		if (Find == INVALID_HANDLE_VALUE)
+		{
+			continue;
+		}
+		do
+		{
+			if ((Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || Count >= Max)
+			{
+				continue;
+			}
+			StrCpyNW(Files[Count].Name, Data.cFileName, _countof(Files[Count].Name));
+			Files[Count].WriteTime = Data.ftLastWriteTime;
+			Files[Count].Size = ((UINT64)Data.nFileSizeHigh << 32) | Data.nFileSizeLow;
+			Count++;
+		} while (FindNextFileW(Find, &Data));
+		FindClose(Find);
+	}
+
+	// Newest first. A report created after a problem should prefer the logs
+	// from that session over older recordings in the same folder.
+	for (UINT Index = 1; Index < Count; Index++)
+	{
+		ReportDiagFile Item = Files[Index];
+		int Position = (int)Index - 1;
+		while (Position >= 0 && CompareFileTime(&Files[Position].WriteTime, &Item.WriteTime) < 0)
+		{
+			Files[Position + 1] = Files[Position];
+			Position--;
+		}
+		Files[Position + 1] = Item;
+	}
+	return Count;
+}
+
+static BOOL Report__CollectDiagnostics(LPCWSTR DiagnosticsFolder, BOOL IncludePaths,
+	ReportDiagStats* Stats, DWORD* Error)
+{
+	(void)Error;
+	Stats->DiagnosticsOn = gConfig.WriteDiagnostics != 0;
+#if !CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	Stats->DiagnosticsOn = FALSE;
+#endif
+	if (!Stats->DiagnosticsOn)
+	{
+		return TRUE;
+	}
+
+	ReportSensitive Sensitive;
+	ReportToken Tokens[8];
+	UINT TokenCount = 0;
+	if (!IncludePaths)
+	{
+		Report__BuildSensitive(&Sensitive);
+		TokenCount = Report__BuildTokens(&Sensitive, Tokens, _countof(Tokens));
+	}
+
+	UINT64 Remaining = REPORT_MAX_TOTAL_BYTES;
+	WCHAR Destination[MAX_PATH];
+	WCHAR Source[MAX_PATH];
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	if (GetRunTracePath(Source, _countof(Source)) && PathFileExistsW(Source))
+	{
+		UINT64 Cap = min(REPORT_MAX_FILE_BYTES, Remaining);
+		if (Cap > 0 && Report__JoinPath(Destination, _countof(Destination), DiagnosticsFolder,
+			L"camstudio-runtrace.txt"))
+		{
+			UINT64 Written = 0;
+			BOOL Truncated = FALSE;
+			if (Report__CopyTail(Source, Destination, Cap, Tokens, TokenCount, &Written, &Truncated))
+			{
+				Stats->FileCount++;
+				Stats->Bytes += Written;
+				if (Truncated)
+				{
+					Stats->TruncatedCount++;
+				}
+				Remaining = Written >= Remaining ? 0 : Remaining - Written;
+			}
+			else
+			{
+				Stats->SkippedCount++;
+			}
+		}
+	}
+#endif
+
+	ReportDiagFile Files[REPORT_MAX_DIAG_FILES];
+	UINT Count = Report__CollectSidecars(Files, _countof(Files));
+	for (UINT Index = 0; Index < Count; Index++)
+	{
+		if (Remaining == 0)
+		{
+			Stats->TotalCapReached = TRUE;
+			break;
+		}
+
+		StrCpyNW(Source, gConfig.OutputFolder, _countof(Source));
+		if (!PathAppendW(Source, Files[Index].Name))
+		{
+			Stats->SkippedCount++;
+			continue;
+		}
+		if (!Report__JoinPath(Destination, _countof(Destination), DiagnosticsFolder, Files[Index].Name))
+		{
+			Stats->SkippedCount++;
+			continue;
+		}
+
+		UINT64 Cap = min(REPORT_MAX_FILE_BYTES, Remaining);
+		UINT64 Written = 0;
+		BOOL Truncated = FALSE;
+		if (Report__CopyTail(Source, Destination, Cap, Tokens, TokenCount, &Written, &Truncated))
+		{
+			Stats->FileCount++;
+			Stats->Bytes += Written;
+			if (Truncated)
+			{
+				Stats->TruncatedCount++;
+			}
+			Remaining = Written >= Remaining ? 0 : Remaining - Written;
+		}
+		else
+		{
+			Stats->SkippedCount++;
+		}
+	}
+	return TRUE;
+}
+
+static BOOL Report__FolderBytes(LPCWSTR Folder, UINT64* Bytes)
+{
+	*Bytes = 0;
+	WCHAR Search[MAX_PATH];
+	if (!Report__JoinPath(Search, _countof(Search), Folder, L"*"))
+	{
+		return FALSE;
+	}
+
+	WIN32_FIND_DATAW Data;
+	HANDLE Find = FindFirstFileW(Search, &Data);
+	if (Find == INVALID_HANDLE_VALUE)
+	{
+		return GetLastError() == ERROR_FILE_NOT_FOUND;
+	}
+	do
+	{
+		if (wcscmp(Data.cFileName, L".") == 0 || wcscmp(Data.cFileName, L"..") == 0)
+		{
+			continue;
+		}
+		WCHAR Path[MAX_PATH];
+		if (!Report__JoinPath(Path, _countof(Path), Folder, Data.cFileName))
+		{
+			FindClose(Find);
+			return FALSE;
+		}
+		if (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		{
+			UINT64 Child = 0;
+			if (!Report__FolderBytes(Path, &Child))
+			{
+				FindClose(Find);
+				return FALSE;
+			}
+			*Bytes += Child;
+		}
+		else
+		{
+			*Bytes += ((UINT64)Data.nFileSizeHigh << 32) | Data.nFileSizeLow;
+		}
+	} while (FindNextFileW(Find, &Data));
+	FindClose(Find);
+	return TRUE;
+}
+
+static void Report__RemoveTree(LPCWSTR Folder)
+{
+	WCHAR Search[MAX_PATH];
+	if (!Report__JoinPath(Search, _countof(Search), Folder, L"*"))
+	{
+		return;
+	}
+
+	WIN32_FIND_DATAW Data;
+	HANDLE Find = FindFirstFileW(Search, &Data);
+	if (Find != INVALID_HANDLE_VALUE)
+	{
+		do
+		{
+			if (wcscmp(Data.cFileName, L".") == 0 || wcscmp(Data.cFileName, L"..") == 0)
+			{
+				continue;
+			}
+			WCHAR Path[MAX_PATH];
+			if (!Report__JoinPath(Path, _countof(Path), Folder, Data.cFileName))
+			{
+				continue;
+			}
+			if (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+			{
+				Report__RemoveTree(Path);
+			}
+			else
+			{
+				DeleteFileW(Path);
+			}
+		} while (FindNextFileW(Find, &Data));
+		FindClose(Find);
+	}
+	RemoveDirectoryW(Folder);
+}
+
+static BOOL Report__ScanForbidden(LPCWSTR Folder, WCHAR* Offender, size_t OffenderCount)
+{
+	static const LPCWSTR Extensions[] =
+	{
+		L".mp4", L".wav", L".json", L".png", L".jpg", L".jpeg", L".bmp",
+		L".gif", L".webp", L".avi", L".mkv", L".mov", L".webm", L".m4a",
+	};
+
+	WCHAR Search[MAX_PATH];
+	if (!Report__JoinPath(Search, _countof(Search), Folder, L"*"))
+	{
+		return FALSE;
+	}
+
+	WIN32_FIND_DATAW Data;
+	HANDLE Find = FindFirstFileW(Search, &Data);
+	if (Find == INVALID_HANDLE_VALUE)
+	{
+		return FALSE;
+	}
+	do
+	{
+		if (wcscmp(Data.cFileName, L".") == 0 || wcscmp(Data.cFileName, L"..") == 0)
+		{
+			continue;
+		}
+		WCHAR Path[MAX_PATH];
+		if (!Report__JoinPath(Path, _countof(Path), Folder, Data.cFileName))
+		{
+			continue;
+		}
+		if (Data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+		{
+			if (Report__ScanForbidden(Path, Offender, OffenderCount))
+			{
+				FindClose(Find);
+				return TRUE;
+			}
+			continue;
+		}
+
+		if (StrCmpIW(Data.cFileName, L"RECOVERED-RECORDINGS.txt") == 0)
+		{
+			StrCpyNW(Offender, Data.cFileName, (int)OffenderCount);
+			FindClose(Find);
+			return TRUE;
+		}
+		LPCWSTR Extension = PathFindExtensionW(Data.cFileName);
+		for (size_t Index = 0; Index < _countof(Extensions); Index++)
+		{
+			if (StrCmpIW(Extension, Extensions[Index]) == 0)
+			{
+				StrCpyNW(Offender, Data.cFileName, (int)OffenderCount);
+				FindClose(Find);
+				return TRUE;
+			}
+		}
+	} while (FindNextFileW(Find, &Data));
+	FindClose(Find);
+	return FALSE;
+}
+
+static void Report__BuildSettingsText(BOOL IncludePaths, WCHAR* Out, size_t Count)
+{
+	Out[0] = 0;
+	WCHAR MicDevice[300];
+	if (!IncludePaths)
+	{
+		StrCpyNW(MicDevice, gConfig.MicrophoneDeviceId[0] ? L"[redacted]" : L"[default]",
+			_countof(MicDevice));
+	}
+	else
+	{
+		StrCpyNW(MicDevice, gConfig.MicrophoneDeviceId[0] ? gConfig.MicrophoneDeviceId : L"[default]",
+			_countof(MicDevice));
+	}
+
+	Report__Append(Out, Count, L"CamStudio settings at the time of the report\n");
+	Report__Append(Out, Count, L"==========================================\n\n");
+	Report__Append(Out, Count, L"Full folder paths: %ls\n",
+		IncludePaths ? L"included as written" : L"not included (redacted)");
+	Report__Append(Out, Count, L"Settings file: %ls\n\n",
+		IncludePaths ? gConfigPath : L"[redacted]");
+
+	Report__Append(Out, Count, L"Capture\n-------\n");
+	Report__Append(Out, Count, L"Mouse cursor: %ls\n", Report__OnOff(gConfig.MouseCursor));
+	Report__Append(Out, Count, L"Client area only: %ls\n", Report__OnOff(gConfig.OnlyClientArea));
+	Report__Append(Out, Count, L"Recording border: %ls\n", Report__OnOff(gConfig.ShowRecordingBorder));
+	Report__Append(Out, Count, L"Keep rounded corners: %ls\n", Report__OnOff(gConfig.KeepRoundedWindowCorners));
+	Report__Append(Out, Count, L"GPU encoder requested: %ls\n", Report__OnOff(gConfig.HardwareEncoder));
+	Report__Append(Out, Count, L"Prefer integrated GPU: %ls\n", Report__OnOff(gConfig.HardwarePreferIntegrated));
+	Report__Append(Out, Count, L"Start delay (seconds): %u\n", gConfig.StartDelaySec);
+	Report__Append(Out, Count, L"Start countdown overlay: %ls\n", Report__OnOff(gConfig.ShowStartCountdownOverlay));
+	Report__Append(Out, Count, L"Show pre-flight before recording: %ls\n", Report__OnOff(gConfig.ShowPreflight));
+	Report__Append(Out, Count, L"Show recording HUD: %ls\n\n", Report__OnOff(gConfig.ShowRecordingHUD));
+
+	Report__Append(Out, Count, L"Output\n------\n");
+	Report__Append(Out, Count, L"Output folder: %ls\n",
+		IncludePaths ? gConfig.OutputFolder : L"[redacted]");
+	Report__Append(Out, Count, L"Open folder when finished: %ls\n", Report__OnOff(gConfig.OpenFolder));
+	Report__Append(Out, Count, L"Fragmented MP4: %ls\n", Report__OnOff(gConfig.FragmentedOutput));
+	Report__Append(Out, Count, L"Length limit: %ls (%u seconds)\n",
+		Report__OnOff(gConfig.EnableLimitLength), gConfig.LimitLength);
+	Report__Append(Out, Count, L"Size limit: %ls (%u MB)\n",
+		Report__OnOff(gConfig.EnableLimitSize), gConfig.LimitSize);
+	Report__Append(Out, Count, L"Disk guard: %ls\n", Report__OnOff(gConfig.EnableDiskGuard));
+	Report__Append(Out, Count, L"Minimum free space (MB): %u\n\n", gConfig.MinFreeSpaceMB);
+
+	Report__Append(Out, Count, L"Video\n-----\n");
+	Report__Append(Out, Count, L"Codec: %ls\n", Recording__VideoCodecName(gConfig.VideoCodec));
+	Report__Append(Out, Count, L"Profile: %ls\n", Recording__ProfileName(gConfig.VideoProfile));
+	Report__Append(Out, Count, L"Maximum width: %u\n", gConfig.VideoMaxWidth);
+	Report__Append(Out, Count, L"Maximum height: %u\n", gConfig.VideoMaxHeight);
+	if (gConfig.VideoMaxFramerate == 0)
+	{
+		Report__Append(Out, Count, L"Maximum frame rate: automatic (display rate)\n");
+	}
+	else
+	{
+		Report__Append(Out, Count, L"Maximum frame rate: %u\n", gConfig.VideoMaxFramerate);
+	}
+	Report__Append(Out, Count, L"Bitrate (kbit/s): %u\n", gConfig.VideoBitrate);
+	Report__Append(Out, Count, L"Adaptive governor: %ls\n", Report__OnOff(gConfig.EnableAdaptiveGovernor));
+	Report__Append(Out, Count, L"Minimum adaptive frame rate: %u\n", gConfig.MinAdaptiveFps);
+	Report__Append(Out, Count, L"Minimum adaptive bitrate (kbit/s): %u\n", gConfig.MinAdaptiveBitrateKbps);
+	Report__Append(Out, Count, L"Gamma-correct resize: %ls\n", Report__OnOff(gConfig.GammaCorrectResize));
+	Report__Append(Out, Count, L"Improved colour conversion: %ls\n", Report__OnOff(gConfig.ImprovedColorConversion));
+	Report__Append(Out, Count, L"Quality preset: %ls\n\n", Report__PresetName(gConfig.LastPreset));
+
+	Report__Append(Out, Count, L"Audio\n-----\n");
+	Report__Append(Out, Count, L"System audio: %ls\n", Report__OnOff(gConfig.CaptureAudio));
+	Report__Append(Out, Count, L"Application-local audio: %ls\n", Report__OnOff(gConfig.ApplicationLocalAudio));
+	Report__Append(Out, Count, L"Codec: %ls\n", Recording__AudioCodecName(gConfig.AudioCodec));
+	Report__Append(Out, Count, L"Channels: %u\n", gConfig.AudioChannels);
+	Report__Append(Out, Count, L"Sample rate: %u\n", gConfig.AudioSamplerate);
+	Report__Append(Out, Count, L"Bitrate (kbit/s): %u\n", gConfig.AudioBitrate);
+	Report__Append(Out, Count, L"Microphone: %ls\n", Report__OnOff(gConfig.CaptureMicrophone));
+	Report__Append(Out, Count, L"Microphone device: %ls\n", MicDevice);
+	Report__Append(Out, Count, L"Microphone volume: %u\n\n", gConfig.MicrophoneVolume);
+
+	Report__Append(Out, Count, L"Diagnostics\n-----------\n");
+	Report__Append(Out, Count, L"Write diagnostic logs: %ls\n", Report__OnOff(gConfig.WriteDiagnostics));
+}
+
+static void Report__BuildSystemText(ReportContext* Context, WCHAR* Out, size_t Count)
+{
+	Out[0] = 0;
+	WCHAR Windows[160];
+	WCHAR Display[160];
+	Report__GetWindowsVersion(Windows, _countof(Windows));
+	Report__GetDisplayInfo(Display, _countof(Display));
+
+	SYSTEM_INFO SystemInfo;
+	GetNativeSystemInfo(&SystemInfo);
+
+	Report__Append(Out, Count, L"CamStudio system information\n");
+	Report__Append(Out, Count, L"============================\n\n");
+	Report__Append(Out, Count, L"Windows: %ls\n", Windows);
+	Report__Append(Out, Count, L"Architecture: %ls (CamStudio: %ls)\n",
+		Report__ArchitectureName(SystemInfo.wProcessorArchitecture), Report__AppArchitecture());
+	Report__Append(Out, Count, L"Display: %ls\n\n", Display);
+
+	Report__Append(Out, Count, L"GPU\n---\n");
+	if (Context->AdapterCount == 0)
+	{
+		Report__Append(Out, Count, L"Adapter: unknown (DXGI returned no adapters)\n");
+	}
+	else
+	{
+		for (UINT Index = 0; Index < Context->AdapterCount; Index++)
+		{
+			ReportAdapter* Item = &Context->Adapters[Index];
+			Report__Append(Out, Count, L"Adapter %u: %ls%ls%ls\n", Index + 1, Item->Name,
+				Item->Software ? L" (software adapter)" : L"",
+				Item->Selected ? L" (selected for GPU encoding)" : L"");
+			Report__Append(Out, Count, L"  Vendor: %ls (0x%04X)\n",
+				Report__VendorName(Item->VendorId), Item->VendorId);
+			Report__Append(Out, Count, L"  Device ID: 0x%04X\n", Item->DeviceId);
+			Report__Append(Out, Count, L"  Subsystem ID: 0x%08X\n", Item->SubSysId);
+			Report__Append(Out, Count, L"  Driver version: %ls\n", Item->Driver);
+			Report__Append(Out, Count, L"  Dedicated video memory: %llu MB\n",
+				(unsigned long long)(Item->DedicatedVideoMemory / (1024ULL * 1024ULL)));
+		}
+	}
+	Report__Append(Out, Count, L"\nEncoder setting: %ls\n",
+		gConfig.HardwareEncoder
+			? (gConfig.HardwarePreferIntegrated ? L"GPU requested, integrated preferred" : L"GPU requested, high performance preferred")
+			: L"software encoding");
+	Report__Append(Out, Count, L"Codec: %ls %ls, %u kbit/s\n",
+		Recording__VideoCodecName(gConfig.VideoCodec), Recording__ProfileName(gConfig.VideoProfile),
+		gConfig.VideoBitrate);
+	Report__Append(Out, Count, L"Container: %ls\n\n",
+		OutputUsesFragmentedContainer() ? L"fragmented MP4" : L"standard MP4");
+
+	Report__Append(Out, Count, L"Identity\n--------\n");
+	if (Context->IncludePaths)
+	{
+		WCHAR Computer[128] = L"unknown";
+		DWORD ComputerLength = _countof(Computer);
+		GetComputerNameW(Computer, &ComputerLength);
+		WCHAR User[128] = L"unknown";
+		DWORD UserLength = _countof(User);
+		GetUserNameW(User, &UserLength);
+		Report__Append(Out, Count, L"Computer name: %ls\n", Computer);
+		Report__Append(Out, Count, L"User name: %ls\n", User);
+		Report__Append(Out, Count, L"Settings file: %ls\n", gConfigPath);
+		WCHAR Exe[MAX_PATH] = L"unknown";
+		GetModuleFileNameW(NULL, Exe, _countof(Exe));
+		Report__Append(Out, Count, L"Program: %ls\n", Exe);
+	}
+	else
+	{
+		Report__Append(Out, Count, L"Computer name: [redacted]\n");
+		Report__Append(Out, Count, L"User name: [redacted]\n");
+		Report__Append(Out, Count, L"Settings file: [redacted]\n");
+		Report__Append(Out, Count, L"Full folder paths were not included in this report.\n");
+	}
+}
+
+static void Report__BuildReadmeText(ReportContext* Context, WCHAR* Out, size_t Count)
+{
+	Out[0] = 0;
+	Report__Append(Out, Count, L"CamStudio diagnostic report\n");
+	Report__Append(Out, Count, L"===========================\n\n");
+	Report__Append(Out, Count, L"Created: %ls (local time)\n\n", Context->LocalTime);
+	Report__Append(Out, Count,
+		L"This folder was created by the CamStudio tray action \"Create diagnostic report...\".\n"
+		L"It is a local snapshot to help diagnose a problem. Nothing was uploaded, and\n"
+		L"CamStudio made no network connection to create it.\n\n");
+
+	Report__Append(Out, Count, L"What is included\n----------------\n");
+	Report__Append(Out, Count, L"- report.txt: plain-language summary and the report size.\n");
+	Report__Append(Out, Count, L"- settings.txt: the CamStudio settings that were active, sanitized.\n");
+	Report__Append(Out, Count, L"- system.txt: Windows build, architecture, display, GPU and driver.\n");
+	if (Context->Diag.DiagnosticsOn)
+	{
+		Report__Append(Out, Count,
+			L"- diagnostics\\: the newest few megabytes of the opt-in CamStudio\n"
+			L"  diagnostic logs (run trace and per-recording stop/diagnostic sidecars).\n"
+			L"  Large logs are cut to their last part and say so at the top of the file.\n\n");
+	}
+	else
+	{
+		Report__Append(Out, Count,
+			L"- No diagnostic logs: diagnostic logging was off when this report was made.\n"
+			L"  The rest of the report is still useful.\n\n");
+	}
+
+	Report__Append(Out, Count, L"What is deliberately excluded\n------------------------------\n");
+	Report__Append(Out, Count,
+		L"Video, audio, transcripts, recording manifests, screenshots and recovered\n"
+		L"recording lists are never included. The report contains no .mp4, .wav or\n"
+		L".json file and no other recording artifact. The settings file is a selected\n"
+		L"summary, not a copy of the whole INI.\n\n");
+
+	Report__Append(Out, Count, L"Full folder paths\n-----------------\n");
+	if (Context->IncludePaths)
+	{
+		Report__Append(Out, Count,
+			L"You chose to include full folder paths. User names, folder locations,\n"
+			L"device ids and the computer name may therefore appear as written.\n\n");
+	}
+	else
+	{
+		Report__Append(Out, Count,
+			L"Full folder paths were not included. Output folders, user names, device\n"
+			L"ids and other machine-specific paths are redacted as [redacted].\n\n");
+	}
+
+	Report__Append(Out, Count, L"Privacy\n-------\n");
+	Report__Append(Out, Count,
+		L"Nothing in this folder was uploaded. You can delete this folder at any\n"
+		L"time. CamStudio does not read it again or change any setting because of it.\n");
+}
+
+static void Report__BuildReportText(ReportContext* Context, UINT64 TotalBytes,
+	WCHAR* Out, size_t Count)
+{
+	Out[0] = 0;
+	WCHAR Windows[160];
+	WCHAR Display[160];
+	Report__GetWindowsVersion(Windows, _countof(Windows));
+	Report__GetDisplayInfo(Display, _countof(Display));
+
+	Report__Append(Out, Count, L"CamStudio diagnostic report\n");
+	Report__Append(Out, Count, L"===========================\n\n");
+	Report__Append(Out, Count, L"Created: %ls (local time)\n", Context->LocalTime);
+	Report__Append(Out, Count, L"Created: %ls (UTC)\n", Context->UtcTime);
+	Report__Append(Out, Count, L"Version: %ls\n", CAMSTUDIO_VERSION_W);
+	Report__Append(Out, Count, L"Build label: %ls\n\n", Report__GitLabel());
+
+	Report__Append(Out, Count, L"Windows: %ls\n", Windows);
+	Report__Append(Out, Count, L"Display: %ls\n", Display);
+
+	LPCWSTR GpuName = L"unknown";
+	LPCWSTR GpuDriver = L"unknown";
+	if (Context->AdapterCount > 0)
+	{
+		UINT Preferred = 0;
+		for (UINT Index = 0; Index < Context->AdapterCount; Index++)
+		{
+			if (Context->Adapters[Index].Selected)
+			{
+				Preferred = Index;
+				break;
+			}
+			if (!Context->Adapters[Index].Software)
+			{
+				Preferred = Index;
+			}
+		}
+		GpuName = Context->Adapters[Preferred].Name;
+		GpuDriver = Context->Adapters[Preferred].Driver;
+	}
+	Report__Append(Out, Count, L"GPU: %ls (driver %ls)\n", GpuName, GpuDriver);
+	Report__Append(Out, Count, L"GPU adapters: %u (details in system.txt)\n", Context->AdapterCount);
+
+	Report__Append(Out, Count, L"Encoder: %ls %ls, %ls, %ux%u max, ",
+		Recording__VideoCodecName(gConfig.VideoCodec), Recording__ProfileName(gConfig.VideoProfile),
+		gConfig.HardwareEncoder ? L"GPU encoder requested" : L"software encoder",
+		gConfig.VideoMaxWidth, gConfig.VideoMaxHeight);
+	if (gConfig.VideoMaxFramerate == 0)
+	{
+		Report__Append(Out, Count, L"automatic frame rate, ");
+	}
+	else
+	{
+		Report__Append(Out, Count, L"%u fps max, ", gConfig.VideoMaxFramerate);
+	}
+	Report__Append(Out, Count, L"%u kbit/s, %ls\n", gConfig.VideoBitrate,
+		OutputUsesFragmentedContainer() ? L"fragmented MP4" : L"standard MP4");
+
+	Report__Append(Out, Count, L"Audio: %ls %u kbit/s, %u Hz, %u channel(s); microphone %ls; system audio %ls; application-local audio %ls\n",
+		Recording__AudioCodecName(gConfig.AudioCodec), gConfig.AudioBitrate,
+		gConfig.AudioSamplerate, gConfig.AudioChannels,
+		Report__OnOff(gConfig.CaptureMicrophone), Report__OnOff(gConfig.CaptureAudio),
+		Report__OnOff(gConfig.ApplicationLocalAudio));
+
+	Report__Append(Out, Count, L"Capture defaults: target chosen at start; cursor %ls; client area only %ls; border %ls; start delay %u s; countdown overlay %ls\n",
+		Report__OnOff(gConfig.MouseCursor), Report__OnOff(gConfig.OnlyClientArea),
+		Report__OnOff(gConfig.ShowRecordingBorder), gConfig.StartDelaySec,
+		Report__OnOff(gConfig.ShowStartCountdownOverlay));
+
+	Report__Append(Out, Count, L"Disk guard: %ls",
+		Report__OnOff(gConfig.EnableDiskGuard && gConfig.MinFreeSpaceMB > 0));
+	if (gConfig.EnableDiskGuard && gConfig.MinFreeSpaceMB > 0)
+	{
+		Report__Append(Out, Count, L" (%u MB)", gConfig.MinFreeSpaceMB);
+	}
+	Report__Append(Out, Count, L"\n");
+
+	UINT64 FreeBytes = 0;
+	DWORD FreeError = ERROR_SUCCESS;
+	if (QueryDiskFreeBytes(gConfig.OutputFolder, &FreeBytes, &FreeError))
+	{
+		WCHAR FreeText[64];
+		FormatDiskSpace(FreeBytes, FreeText, _countof(FreeText));
+		Report__Append(Out, Count, L"Free space in the output folder: %ls\n", FreeText);
+	}
+	else
+	{
+		Report__Append(Out, Count, L"Free space in the output folder: unknown\n");
+	}
+
+	Report__Append(Out, Count, L"Full folder paths: %ls\n",
+		Context->IncludePaths ? L"included as written" : L"not included (redacted)");
+
+	if (Context->Diag.DiagnosticsOn)
+	{
+		WCHAR DiagBytes[64];
+		Report__FormatBytes(Context->Diag.Bytes, DiagBytes, _countof(DiagBytes));
+		Report__Append(Out, Count, L"Diagnostics: on; %u file(s), %ls included",
+			Context->Diag.FileCount, DiagBytes);
+		if (Context->Diag.TruncatedCount > 0)
+		{
+			Report__Append(Out, Count, L"; %u truncated", Context->Diag.TruncatedCount);
+		}
+		if (Context->Diag.SkippedCount > 0)
+		{
+			Report__Append(Out, Count, L"; %u skipped", Context->Diag.SkippedCount);
+		}
+		if (Context->Diag.TotalCapReached)
+		{
+			Report__Append(Out, Count, L"; total size cap reached");
+		}
+		Report__Append(Out, Count, L"\n");
+	}
+	else
+	{
+		Report__Append(Out, Count,
+			L"Diagnostics: off; no diagnostic logs were included. The rest of this report is still useful.\n");
+	}
+
+	Report__Append(Out, Count, L"\nWhat is included\n----------------\n");
+	Report__Append(Out, Count,
+		L"README.txt, report.txt, settings.txt, system.txt");
+	if (Context->Diag.DiagnosticsOn)
+	{
+		Report__Append(Out, Count, L", diagnostics\\");
+	}
+	Report__Append(Out, Count, L".\n");
+
+	Report__Append(Out, Count, L"\nWhat is deliberately excluded\n------------------------------\n");
+	Report__Append(Out, Count,
+		L"Video, audio, transcripts, recording manifests, screenshots and recovered\n"
+		L"recording lists. No .mp4, .wav or .json file is copied into this folder.\n");
+
+	Report__Append(Out, Count, L"\nNothing was uploaded. This report was made locally and stays on this PC.\n");
+	Report__Append(Out, Count, L"Total size (bytes): %12llu\n", (unsigned long long)TotalBytes);
+}
+
+static BOOL Report__CreateAt(LPCWSTR Parent, BOOL IncludePaths, WCHAR* FinalPath,
+	size_t FinalCount, UINT64* TotalBytes, DWORD* Error)
+{
+	*Error = ERROR_SUCCESS;
+	FinalPath[0] = 0;
+	*TotalBytes = 0;
+
+	if (Parent == NULL || Parent[0] == 0 || !PathIsDirectoryW(Parent))
+	{
+		*Error = ERROR_PATH_NOT_FOUND;
+		return FALSE;
+	}
+
+	ReportContext Context;
+	ZeroMemory(&Context, sizeof(Context));
+	Context.IncludePaths = IncludePaths;
+
+	SYSTEMTIME Local;
+	SYSTEMTIME Utc;
+	GetLocalTime(&Local);
+	GetSystemTime(&Utc);
+	Report__FormatTimestamp(&Local, Context.LocalTime, _countof(Context.LocalTime));
+	Report__FormatTimestamp(&Utc, Context.UtcTime, _countof(Context.UtcTime));
+	Context.AdapterCount = Report__CollectAdapters(Context.Adapters, (UINT)_countof(Context.Adapters));
+
+	WCHAR Base[64];
+	StrFormat(Base, L"CamStudio-report-%04u%02u%02u-%02u%02u%02u",
+		Local.wYear, Local.wMonth, Local.wDay, Local.wHour, Local.wMinute, Local.wSecond);
+
+	WCHAR Final[MAX_PATH] = L"";
+	if ((size_t)lstrlenW(Parent) + 1 + wcslen(Base) + 8 >= MAX_PATH)
+	{
+		*Error = ERROR_FILENAME_EXCED_RANGE;
+		return FALSE;
+	}
+	for (UINT Suffix = 1; Suffix < 1000; Suffix++)
+	{
+		if (Suffix == 1)
+		{
+			StrFormat(Final, L"%ls\\%ls", Parent, Base);
+		}
+		else
+		{
+			StrFormat(Final, L"%ls\\%ls-%u", Parent, Base, Suffix);
+		}
+		if (!PathFileExistsW(Final))
+		{
+			break;
+		}
+		Final[0] = 0;
+	}
+	if (Final[0] == 0)
+	{
+		*Error = ERROR_ALREADY_EXISTS;
+		return FALSE;
+	}
+
+	LARGE_INTEGER Tick;
+	QueryPerformanceCounter(&Tick);
+	WCHAR Temp[MAX_PATH];
+	if ((size_t)lstrlenW(Parent) + 48 >= MAX_PATH)
+	{
+		*Error = ERROR_FILENAME_EXCED_RANGE;
+		return FALSE;
+	}
+	StrFormat(Temp, L"%ls\\.camstudio-report-%u-%llu.tmp", Parent,
+		(unsigned)GetCurrentProcessId(), (unsigned long long)Tick.QuadPart);
+	if (!CreateDirectoryW(Temp, NULL))
+	{
+		*Error = GetLastError();
+		return FALSE;
+	}
+
+	BOOL Ok = TRUE;
+	WCHAR DiagnosticsFolder[MAX_PATH] = L"";
+	BOOL DiagnosticsRequested = gConfig.WriteDiagnostics != 0;
+#if !CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	DiagnosticsRequested = FALSE;
+#endif
+	if (DiagnosticsRequested)
+	{
+		Ok = Report__JoinPath(DiagnosticsFolder, _countof(DiagnosticsFolder), Temp, L"diagnostics");
+		if (Ok)
+		{
+			Ok = CreateDirectoryW(DiagnosticsFolder, NULL) != FALSE;
+		}
+		if (Ok)
+		{
+			Ok = Report__CollectDiagnostics(DiagnosticsFolder, IncludePaths, &Context.Diag, Error);
+		}
+		if (!Ok && *Error == ERROR_SUCCESS)
+		{
+			*Error = GetLastError();
+		}
+	}
+	else
+	{
+		Context.Diag.DiagnosticsOn = FALSE;
+	}
+
+	WCHAR Path[MAX_PATH];
+	WCHAR Text[16384];
+
+	if (Ok)
+	{
+		Report__BuildSettingsText(IncludePaths, Text, _countof(Text));
+		Ok = Report__JoinPath(Path, _countof(Path), Temp, L"settings.txt") &&
+			Report__WriteTextFile(Path, Text, Error);
+	}
+	if (Ok)
+	{
+		Report__BuildSystemText(&Context, Text, _countof(Text));
+		Ok = Report__JoinPath(Path, _countof(Path), Temp, L"system.txt") &&
+			Report__WriteTextFile(Path, Text, Error);
+	}
+	if (Ok)
+	{
+		Report__BuildReadmeText(&Context, Text, _countof(Text));
+		Ok = Report__JoinPath(Path, _countof(Path), Temp, L"README.txt") &&
+			Report__WriteTextFile(Path, Text, Error);
+	}
+	if (Ok)
+	{
+		UINT64 OtherBytes = 0;
+		Ok = Report__FolderBytes(Temp, &OtherBytes);
+		if (!Ok)
+		{
+			*Error = GetLastError();
+		}
+		else
+		{
+			Report__BuildReportText(&Context, 0, Text, _countof(Text));
+			int Utf8Length = WideCharToMultiByte(CP_UTF8, 0, Text, -1, NULL, 0, NULL, NULL) - 1;
+			if (Utf8Length < 0)
+			{
+				Utf8Length = 0;
+			}
+			UINT64 Total = OtherBytes + 3 + (UINT64)Utf8Length;
+			Context.TotalBytes = Total;
+			Report__BuildReportText(&Context, Total, Text, _countof(Text));
+			Ok = Report__JoinPath(Path, _countof(Path), Temp, L"report.txt") &&
+				Report__WriteTextFile(Path, Text, Error);
+		}
+	}
+	if (Ok)
+	{
+		WCHAR Offender[MAX_PATH];
+		if (Report__ScanForbidden(Temp, Offender, _countof(Offender)))
+		{
+			*Error = ERROR_INVALID_DATA;
+			Ok = FALSE;
+		}
+	}
+	if (Ok)
+	{
+		if (!MoveFileExW(Temp, Final, 0))
+		{
+			*Error = GetLastError();
+			Ok = FALSE;
+		}
+	}
+
+	if (!Ok)
+	{
+		if (*Error == ERROR_SUCCESS)
+		{
+			*Error = GetLastError();
+		}
+		Report__RemoveTree(Temp);
+		return FALSE;
+	}
+
+	StrCpyNW(FinalPath, Final, (int)FinalCount);
+	*TotalBytes = Context.TotalBytes;
+	return TRUE;
+}
+
+static HRESULT Report__PickFolder(WCHAR* Folder, size_t Count, BOOL* IncludePaths)
+{
+	Folder[0] = 0;
+	*IncludePaths = FALSE;
+
+	IFileDialog* Dialog = NULL;
+	HRESULT Result = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER,
+		&IID_IFileDialog, (void**)&Dialog);
+	if (FAILED(Result))
+	{
+		return Result;
+	}
+
+	DWORD Options = 0;
+	if (SUCCEEDED(IFileDialog_GetOptions(Dialog, &Options)))
+	{
+		IFileDialog_SetOptions(Dialog, Options |
+			FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+	}
+	IFileDialog_SetTitle(Dialog, L"Choose a folder for the CamStudio diagnostic report");
+	IFileDialog_SetOkButtonLabel(Dialog, L"Create report here");
+
+	IFileDialogCustomize* Customize = NULL;
+	if (SUCCEEDED(IFileDialog_QueryInterface(Dialog, &IID_IFileDialogCustomize, (void**)&Customize)))
+	{
+		IFileDialogCustomize_AddCheckButton(Customize, REPORT_PICKER_INCLUDE_PATHS,
+			L"Include full folder paths and user name", FALSE);
+	}
+
+	LPWSTR Documents = NULL;
+	if (SUCCEEDED(SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, NULL, &Documents)))
+	{
+		WCHAR Start[MAX_PATH];
+		StrCpyNW(Start, Documents, _countof(Start));
+		if (PathAppendW(Start, L"CamStudio reports") && PathIsDirectoryW(Start))
+		{
+			// Use the suggested folder when it already exists. Never create it
+			// just because the picker was opened or cancelled.
+		}
+		else
+		{
+			StrCpyNW(Start, Documents, _countof(Start));
+		}
+		IShellItem* Item = NULL;
+		if (SUCCEEDED(SHCreateItemFromParsingName(Start, NULL, &IID_IShellItem, &Item)))
+		{
+			IFileDialog_SetFolder(Dialog, Item);
+			IShellItem_Release(Item);
+		}
+		CoTaskMemFree(Documents);
+	}
+
+	Result = IFileDialog_Show(Dialog, gWindow);
+	if (SUCCEEDED(Result))
+	{
+		IShellItem* Item = NULL;
+		if (SUCCEEDED(IFileDialog_GetResult(Dialog, &Item)))
+		{
+			LPWSTR Path = NULL;
+			if (SUCCEEDED(IShellItem_GetDisplayName(Item, SIGDN_FILESYSPATH, &Path)))
+			{
+				StrCpyNW(Folder, Path, (int)Count);
+				CoTaskMemFree(Path);
+			}
+			IShellItem_Release(Item);
+		}
+		if (Folder[0] != 0 && Customize != NULL)
+		{
+			BOOL Checked = FALSE;
+			if (SUCCEEDED(IFileDialogCustomize_GetCheckButtonState(Customize,
+				REPORT_PICKER_INCLUDE_PATHS, &Checked)))
+			{
+				*IncludePaths = Checked;
+			}
+		}
+	}
+
+	if (Customize != NULL)
+	{
+		IFileDialogCustomize_Release(Customize);
+	}
+	IFileDialog_Release(Dialog);
+	return Result;
+}
+
+static void Report__LayoutDone(HWND Window)
+{
+	HWND Text = GetDlgItem(Window, ID_REPORT_TEXT);
+	if (Text == NULL)
+	{
+		return;
+	}
+
+	HDC Dc = GetDC(Window);
+	if (Dc == NULL)
+	{
+		return;
+	}
+
+	HFONT Font = (HFONT)SendMessageW(Text, WM_GETFONT, 0, 0);
+	if (Font == NULL)
+	{
+		Font = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+	}
+	HGDIOBJ OldFont = NULL;
+	if (Font != NULL)
+	{
+		OldFont = SelectObject(Dc, Font);
+	}
+
+	RECT TextRect = { 0, 0, 0, 0 };
+	DrawTextW(Dc, gReportText, -1, &TextRect, DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS);
+	int TextWidth = TextRect.right - TextRect.left;
+	int TextHeight = TextRect.bottom - TextRect.top;
+
+	int MaxTextWidth = Recording__ScaleForDpi(Window, 660);
+	if (TextWidth > MaxTextWidth)
+	{
+		TextRect = (RECT){ 0, 0, MaxTextWidth, 0 };
+		DrawTextW(Dc, gReportText, -1, &TextRect,
+			DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_EXPANDTABS | DT_WORDBREAK);
+		TextWidth = TextRect.right - TextRect.left;
+		TextHeight = TextRect.bottom - TextRect.top;
+	}
+
+	if (OldFont != NULL)
+	{
+		SelectObject(Dc, OldFont);
+	}
+	ReleaseDC(Window, Dc);
+
+	if (TextWidth <= 0 || TextHeight <= 0)
+	{
+		return;
+	}
+
+	int Padding = Recording__ScaleForDpi(Window, 8);
+	int TextPad = Recording__ScaleForDpi(Window, 2);
+
+	static const int ButtonIds[] = { ID_REPORT_OPEN, IDCANCEL };
+	RECT ButtonRects[ARRAYSIZE(ButtonIds)];
+	for (size_t Index = 0; Index < ARRAYSIZE(ButtonIds); Index++)
+	{
+		HWND Button = GetDlgItem(Window, ButtonIds[Index]);
+		if (Button == NULL)
+		{
+			return;
+		}
+		GetWindowRect(Button, &ButtonRects[Index]);
+		MapWindowPoints(NULL, Window, (POINT*)&ButtonRects[Index], 2);
+	}
+	int ButtonHeight = ButtonRects[0].bottom - ButtonRects[0].top;
+	int ButtonRowLeft = ButtonRects[0].left;
+	int ButtonRowWidth = ButtonRects[ARRAYSIZE(ButtonRects) - 1].right - ButtonRowLeft;
+
+	int ClientWidth = max(TextWidth, ButtonRowWidth) + 2 * Padding;
+	int ClientHeight = Padding + TextHeight + TextPad + Padding + ButtonHeight + Padding;
+
+	RECT WindowRect;
+	RECT ClientRect;
+	GetWindowRect(Window, &WindowRect);
+	GetClientRect(Window, &ClientRect);
+	int FrameWidth = (WindowRect.right - WindowRect.left) - ClientRect.right;
+	int FrameHeight = (WindowRect.bottom - WindowRect.top) - ClientRect.bottom;
+	int WindowWidth = ClientWidth + FrameWidth;
+	int WindowHeight = ClientHeight + FrameHeight;
+
+	int X = 0;
+	int Y = 0;
+	MONITORINFO MonitorInfo = { .cbSize = sizeof(MonitorInfo) };
+	HMONITOR Monitor = MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST);
+	if (Monitor != NULL && GetMonitorInfoW(Monitor, &MonitorInfo))
+	{
+		int WorkWidth = MonitorInfo.rcWork.right - MonitorInfo.rcWork.left;
+		int WorkHeight = MonitorInfo.rcWork.bottom - MonitorInfo.rcWork.top;
+		X = MonitorInfo.rcWork.left + max(0, (WorkWidth - WindowWidth) / 2);
+		Y = MonitorInfo.rcWork.top + max(0, (WorkHeight - WindowHeight) / 2);
+	}
+
+	SetWindowPos(Window, NULL, X, Y, WindowWidth, WindowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(Text, NULL, Padding, Padding, ClientWidth - 2 * Padding, TextHeight + TextPad,
+		SWP_NOZORDER | SWP_NOACTIVATE);
+
+	int RowX = Padding + max(0, (ClientWidth - 2 * Padding - ButtonRowWidth) / 2);
+	int RowY = ClientHeight - Padding - ButtonHeight;
+	for (size_t Index = 0; Index < ARRAYSIZE(ButtonIds); Index++)
+	{
+		HWND Button = GetDlgItem(Window, ButtonIds[Index]);
+		int Width = ButtonRects[Index].right - ButtonRects[Index].left;
+		SetWindowPos(Button, NULL,
+			RowX + (ButtonRects[Index].left - ButtonRowLeft), RowY, Width, ButtonHeight,
+			SWP_NOZORDER | SWP_NOACTIVATE);
+	}
+}
+
+static INT_PTR CALLBACK ReportDoneDialogProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
+{
+	(void)LParam;
+
+	switch (Message)
+	{
+	case WM_INITDIALOG:
+		SetDlgItemTextW(Window, ID_REPORT_TEXT, gReportText);
+		Report__LayoutDone(Window);
+		return TRUE;
+
+	case WM_COMMAND:
+		switch (LOWORD(WParam))
+		{
+		case ID_REPORT_OPEN:
+			if (gReportFolder[0] != 0)
+			{
+				ShowFileInFolder(gReportFolder);
+			}
+			return TRUE;
+		case IDOK:
+		case IDCANCEL:
+			DestroyWindow(Window);
+			return TRUE;
+		}
+		break;
+
+	case WM_CLOSE:
+		DestroyWindow(Window);
+		return TRUE;
+
+	case WM_DESTROY:
+		if (gReportWindow == Window)
+		{
+			gReportWindow = NULL;
+		}
+		return TRUE;
+	}
+	return FALSE;
+}
+
+static void Report__ShowDone(LPCWSTR Folder, UINT64 TotalBytes, BOOL IncludePaths)
+{
+	WCHAR Size[64];
+	Report__FormatBytes(TotalBytes, Size, _countof(Size));
+	_snwprintf_s(gReportText, _countof(gReportText), _TRUNCATE,
+		L"Diagnostic report created.\n\nFolder:\n%ls\n\nSize: %ls (%llu bytes)\n"
+		L"Full folder paths: %ls\n\nNothing was uploaded. You can open the folder now "
+		L"or close this window.",
+		Folder, Size, (unsigned long long)TotalBytes,
+		IncludePaths ? L"included as written" : L"not included (redacted)");
+	StrCpyNW(gReportFolder, Folder, _countof(gReportFolder));
+
+	if (gReportWindow != NULL && IsWindow(gReportWindow))
+	{
+		DestroyWindow(gReportWindow);
+	}
+	gReportWindow = NULL;
+
+	BYTE __declspec(align(4)) Data[4096];
+	ZeroMemory(Data, sizeof(Data));
+
+	BYTE* End = Data + sizeof(Data);
+	BYTE* Ptr = Data;
+	DLGTEMPLATE* Dialog = (DLGTEMPLATE*)Ptr;
+	Ptr += sizeof(DLGTEMPLATE);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	*(WCHAR*)Ptr = 0;
+	Ptr += sizeof(WCHAR);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	*(WCHAR*)Ptr = 0;
+	Ptr += sizeof(WCHAR);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	{
+		const WCHAR Title[] = L"Diagnostic Report Created";
+		CopyMemory(Ptr, Title, sizeof(Title));
+		Ptr += sizeof(Title);
+	}
+
+	Ptr = Config__Align(Ptr, sizeof(WORD));
+	*(WORD*)Ptr = 9;
+	Ptr += sizeof(WORD);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	{
+		const WCHAR Font[] = L"Segoe UI";
+		CopyMemory(Ptr, Font, sizeof(Font));
+		Ptr += sizeof(Font);
+	}
+
+	int ItemCount = 0;
+	Ptr = Config__DoDialogItem(Ptr, "", ID_REPORT_TEXT, CONTROL_STATIC,
+		SS_LEFT | SS_NOPREFIX, 8, 8, 324, 104);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Open folder", ID_REPORT_OPEN, CONTROL_BUTTON,
+		WS_TABSTOP | BS_DEFPUSHBUTTON, 8, 120, 76, 14);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Close", IDCANCEL, CONTROL_BUTTON,
+		WS_TABSTOP | BS_PUSHBUTTON, 268, 120, 64, 14);
+	ItemCount++;
+
+	*Dialog = (DLGTEMPLATE)
+	{
+		.style = DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU,
+		.dwExtendedStyle = WS_EX_APPWINDOW,
+		.cdit = ItemCount,
+		.cx = 340,
+		.cy = 142,
+	};
+
+	Assert(Ptr <= End);
+	gReportWindow = CreateDialogIndirectParamW(GetModuleHandleW(NULL),
+		(LPCDLGTEMPLATEW)Data, NULL, ReportDoneDialogProc, 0);
+	if (gReportWindow != NULL)
+	{
+		ShowWindow(gReportWindow, SW_SHOWNORMAL);
+		SetForegroundWindow(gReportWindow);
+		SetWindowPos(gReportWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+		SetWindowPos(gReportWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+	}
+}
+
+static void Report__CreateInteractive(void)
+{
+	WCHAR Parent[MAX_PATH];
+	BOOL IncludePaths = FALSE;
+	HRESULT Pick = Report__PickFolder(Parent, _countof(Parent), &IncludePaths);
+	if (Pick == HRESULT_FROM_WIN32(ERROR_CANCELLED) || Pick == S_FALSE)
+	{
+		return;
+	}
+	if (FAILED(Pick) || Parent[0] == 0)
+	{
+		WCHAR Text[512];
+		_snwprintf_s(Text, _countof(Text), _TRUNCATE,
+			L"Could not open the folder picker.\n\nWindows error: 0x%08X\n\n"
+			L"No report was created.", (unsigned)Pick);
+		MessageBoxW(gWindow, Text, L"Diagnostic Report", MB_ICONERROR);
+		return;
+	}
+
+	WCHAR Final[MAX_PATH];
+	UINT64 TotalBytes = 0;
+	DWORD Error = ERROR_SUCCESS;
+	if (!Report__CreateAt(Parent, IncludePaths, Final, _countof(Final), &TotalBytes, &Error))
+	{
+		WCHAR Reason[300];
+		WCHAR Text[1024];
+		FormatDiskError(Error, Reason, _countof(Reason));
+		_snwprintf_s(Text, _countof(Text), _TRUNCATE,
+			L"Could not create the diagnostic report.\n\nFolder: %ls\nWindows error: %ls\n\n"
+			L"No partial report was left behind. CamStudio is still running.",
+			Parent, Reason);
+		MessageBoxW(gWindow, Text, L"Diagnostic Report", MB_ICONERROR);
+		return;
+	}
+
+	Report__ShowDone(Final, TotalBytes, IncludePaths);
+}
+
 
 static void StopDiskGuard(void)
 {
@@ -7736,6 +9621,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			AppendMenuW(Menu, MF_STRING, CMD_CAMSTUDIO, CAMSTUDIO_TITLE);
 			AppendMenuW(Menu, MF_SEPARATOR, 0, NULL);
 			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_PREFLIGHT, L"Pre-flight check...");
+			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_CREATE_REPORT, L"Create diagnostic report...");
 			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_SETTINGS, L"Settings");
 			AppendMenuW(Menu, MF_STRING, CMD_DONATE, L"Donate");
 			AppendMenuW(Menu, MF_STRING, CMD_QUIT, L"Exit");
@@ -7758,6 +9644,13 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 				if (!gRecording)
 				{
 					Preflight_Show();
+				}
+			}
+			else if (Command == CMD_CREATE_REPORT)
+			{
+				if (!gRecording && !gCliOneShot && !gAppClosing)
+				{
+					Report__CreateInteractive();
 				}
 			}
 			else if (Command == CMD_SETTINGS)
@@ -9028,8 +10921,7 @@ void WinMainCRTStartup()
 	{
 		// Give a one-shot a console to print user-facing errors to when the
 		// caller started it from a prompt. Harmless when there is no console.
-		AttachConsole(ATTACH_PARENT_PROCESS);
-		gConfig.StartDelaySec = 0;
+		AttachConsole(ATTACH_PARENT_PROCESS);		gConfig.StartDelaySec = 0;
 		gConfig.OpenFolder = FALSE;
 		if (gCliSystemAudioOverride)
 		{
