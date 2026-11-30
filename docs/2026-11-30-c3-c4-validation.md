@@ -2,7 +2,8 @@
 
 **Status:** passed on the reference machine, 30 November 2026
 **Branch:** `feat/3.4-c3-c4`
-**Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings
+**Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings.
+GitHub Actions x64 and arm64 builds pass for this branch (run 46397996312).
 **Binary SHA-256:** `F1F5776A081EDF436C3712308AA7963733D78DAF8616138E258686060E402634`
 **Version:** unchanged at 3.3.0 (no release was cut)
 
@@ -22,6 +23,7 @@ recordings and the built exe are not committed to the repository.
 | Test | Result |
 |---|---|
 | x64 release build | pass, no new warnings |
+| GitHub Actions build matrix (x64 + arm64) | pass, run 46397996312 |
 | Summary appears after an interactive stop | pass, 0.36-1.14 s after stop |
 | Summary values match the file | pass (see below) |
 | Open / Show in folder / Copy path / Delete | present; Copy path and confirmed Delete exercised; Open and Show use the existing shell helpers |
@@ -150,12 +152,12 @@ APIs only.
 
 ## Known gaps
 
-- **arm64 compile is not verified on this machine.** `build.cmd arm64` fails
+- **Local arm64 build is unavailable on this machine.** `build.cmd arm64` fails
   before compiling the new code because the local Visual Studio install lacks
   the arm64 libraries (`LNK1181: cannot open input file 'libvcruntime.lib'`,
-  plus an unknown `/arch:armv8.1` option). The change uses no
-  architecture-specific code; it needs a machine with the arm64 build tools
-  or a CI runner that provides them.
+  plus an unknown `/arch:armv8.1` option). The GitHub Actions arm64 build
+  passes for this branch; arm64 runtime behaviour was not exercised on this
+  machine.
 - AMD/lower-end hardware and logoff remain untested, as before.
 - Pause was not exercised; `paused_ms` is recorded but its value was not
   separately measured.
