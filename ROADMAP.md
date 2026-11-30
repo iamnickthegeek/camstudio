@@ -182,6 +182,14 @@ Risk is delivery risk, not user risk.
   paths optional, and the last few megabytes of diagnostics.
 - The user chooses the folder. Nothing is uploaded.
 - Typically under 10 MB in the normal case.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c5-validation.md` for the bundle layout, redaction rules,
+  test table, size measurements and screenshots. **Create diagnostic report...**
+  in the tray menu builds a chosen folder with a readable summary, settings,
+  system/GPU/driver details and the capped tail of the opt-in diagnostics. It
+  contains no recording content, is disabled while recording, redacts paths by
+  default with an explicit opt-in checkbox, writes atomically, never overwrites
+  and uploads nothing. The rest of 3.4 remains open.
 
 **C6 - Disk guard**
 
@@ -616,15 +624,14 @@ They are not a substitute for the task tests.
 | Manifest | Always written. It is small and is the foundation for later work. |
 | Settings dialog | Extend the current dialog for 3.4-3.7. A tabbed redesign is a separate future project, not part of this roadmap. |
 | Blur | Post-record only in this release. No live blur. |
+| Crash bundle | A folder is the deliverable. No zip compressor, no upload and no automatic crash handler in this slice. |
 
 ### Still open
 
 1. Presets: per-user, per-machine, or stored in the portable INI?
-2. Crash bundle: folder or zip? (Recommendation: folder first; zip only if a
-   small built-in compressor is acceptable.)
-3. Cursor highlight: live or post? (Recommendation: live, measured.)
-4. Screenshot: PNG only, or PNG and JPG?
-5. Localisation: which languages, and is string externalisation funded in 3.7
+2. Cursor highlight: live or post? (Recommendation: live, measured.)
+3. Screenshot: PNG only, or PNG and JPG?
+4. Localisation: which languages, and is string externalisation funded in 3.7
    or later?
 
 ## Public summary for the website
@@ -661,3 +668,8 @@ telemetry, and the portable single exe stays.
   reference machine, including display-affinity exclusion from monitor, window
   and region captures, click-through, 69-110 ms appearance and three paired
   1080p60 performance runs; the rest of 3.4 remains open.
+- 30 November 2026: C5 (local diagnostic report) passed its acceptance criteria
+  on the reference machine: a tray-created folder with app, Windows, GPU/driver
+  and settings details plus the capped tail of opt-in diagnostics, no recording
+  content, paths redacted by default, atomic and local only; the rest of 3.4
+  remains open.
