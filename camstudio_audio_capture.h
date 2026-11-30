@@ -32,6 +32,11 @@ typedef struct
 	_Atomic(uint64_t) OverflowCount;
 	_Atomic(uint64_t) NearOverflowCount;
 	_Atomic(uint32_t) MaxBufferedBytes;
+	// Peak absolute sample in the last blocks, scaled 0..1000000. The capture
+	// thread updates it as data arrives, so a meter can read it without
+	// consuming the ring. Reading resets it; a recording that is never polled
+	// keeps the peak for the whole session.
+	_Atomic(uint32_t) PeakLevel;
 }
 AudioCapture;
 
@@ -72,6 +77,9 @@ static DWORD AudioCapture_EnumerateMicrophones(LPWSTR* OutNames, LPWSTR* OutIds,
 static bool AudioCapture_GetData(AudioCapture* Capture, AudioCaptureData* Data, uint64_t ExpectedTimestamp);
 static void AudioCapture_ReleaseData(AudioCapture* Capture, AudioCaptureData* Data);
 static uint32_t AudioCapture_GetBufferedBytes(AudioCapture* Capture);
+// Returns the peak absolute sample since the last call, 0..1, and resets the
+// window. Does not read or advance the ring.
+static float AudioCapture_GetPeakLevel(AudioCapture* Capture);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static void AudioCapture_GetDiagnostics(AudioCapture* Capture, AudioCaptureDiagnostics* Out);
 #endif
@@ -157,6 +165,80 @@ static IActivateAudioInterfaceCompletionHandlerVtbl AudioCaptureActivateVtbl =
 	.ActivateCompleted = &AudioCaptureActivate__ActivateCompleted,
 };
 
+static float AudioCapture__SamplePeak(const WAVEFORMATEX* Format, const BYTE* Sample)
+{
+	if (Format->wBitsPerSample == 32)
+	{
+		BOOL IsFloat = Format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+		if (Format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && Format->cbSize >= 22)
+		{
+			const WAVEFORMATEXTENSIBLE* Ex = (const WAVEFORMATEXTENSIBLE*)Format;
+			IsFloat = IsEqualGUID(&Ex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+		}
+
+		if (IsFloat)
+		{
+			float Value;
+			CopyMemory(&Value, Sample, sizeof(Value));
+			return fabsf(Value);
+		}
+
+		int32_t Value;
+		CopyMemory(&Value, Sample, sizeof(Value));
+		return fabsf((float)Value / 2147483648.0f);
+	}
+	if (Format->wBitsPerSample == 16)
+	{
+		int16_t Value;
+		CopyMemory(&Value, Sample, sizeof(Value));
+		return fabsf((float)Value / 32768.0f);
+	}
+	if (Format->wBitsPerSample == 8)
+	{
+		return fabsf(((float)*Sample - 128.0f) / 128.0f);
+	}
+	return 0.0f;
+}
+
+// The capture thread already has the block in hand, so the peak costs one pass
+// over the samples and never touches the ring. This is the metering path the
+// pre-flight panel and the 5-second test use.
+static void AudioCapture__UpdatePeak(AudioCapture* Capture, const BYTE* Samples, UINT32 Frames)
+{
+	if (Capture->Format == NULL || Samples == NULL || Frames == 0)
+	{
+		return;
+	}
+
+	UINT32 Channels = Capture->Format->nChannels;
+	UINT32 BytesPerSample = Capture->Format->wBitsPerSample / 8;
+	float Peak = 0.0f;
+	for (UINT32 Frame = 0; Frame < Frames; Frame++)
+	{
+		const BYTE* Sample = Samples + (SIZE_T)Frame * Capture->Format->nBlockAlign;
+		for (UINT32 Channel = 0; Channel < Channels; Channel++)
+		{
+			float Value = AudioCapture__SamplePeak(Capture->Format, Sample);
+			if (Value > Peak)
+			{
+				Peak = Value;
+			}
+			Sample += BytesPerSample;
+		}
+	}
+
+	uint32_t Scaled = (uint32_t)(Peak * 1000000.0f + 0.5f);
+	if (Scaled > 1000000)
+	{
+		Scaled = 1000000;
+	}
+	uint32_t Previous = atomic_load_explicit(&Capture->PeakLevel, memory_order_relaxed);
+	while (Scaled > Previous &&
+		!atomic_compare_exchange_weak_explicit(&Capture->PeakLevel, &Previous, Scaled, memory_order_relaxed, memory_order_relaxed))
+	{
+	}
+}
+
 static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 {
 	AudioCapture* Capture = Arg;
@@ -219,6 +301,11 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 			else
 			{
 				atomic_fetch_add_explicit(&Capture->OverflowCount, 1, memory_order_relaxed);
+			}
+
+			if (!(Flags & AUDCLNT_BUFFERFLAGS_SILENT))
+			{
+				AudioCapture__UpdatePeak(Capture, Buffer, Frames);
 			}
 
 			HR(IAudioCaptureClient_ReleaseBuffer(CaptureClient, Frames));
@@ -427,6 +514,7 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 		atomic_init(&Capture->OverflowCount, 0);
 		atomic_init(&Capture->NearOverflowCount, 0);
 		atomic_init(&Capture->MaxBufferedBytes, 0);
+		atomic_init(&Capture->PeakLevel, 0);
 
 		Capture->Stop = false;
 
@@ -574,6 +662,7 @@ bool AudioCapture_StartMicrophone(AudioCapture* Capture, LPCWSTR DeviceId, const
 		atomic_init(&Capture->OverflowCount, 0);
 		atomic_init(&Capture->NearOverflowCount, 0);
 		atomic_init(&Capture->MaxBufferedBytes, 0);
+		atomic_init(&Capture->PeakLevel, 0);
 
 		Capture->Stop = false;
 
@@ -773,6 +862,20 @@ uint32_t AudioCapture_GetBufferedBytes(AudioCapture* Capture)
 	uint32_t Read = atomic_load_explicit(&Capture->BufferRead, memory_order_relaxed);
 	uint32_t Write = atomic_load_explicit(&Capture->BufferWrite, memory_order_acquire);
 	return Write - Read;
+}
+
+float AudioCapture_GetPeakLevel(AudioCapture* Capture)
+{
+	if (Capture == NULL)
+	{
+		return 0.0f;
+	}
+	uint32_t Scaled = atomic_exchange_explicit(&Capture->PeakLevel, 0, memory_order_relaxed);
+	if (Scaled > 1000000)
+	{
+		Scaled = 1000000;
+	}
+	return (float)Scaled / 1000000.0f;
 }
 
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS

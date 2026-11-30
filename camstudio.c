@@ -51,6 +51,7 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define WM_CAMSTUDIO_STOP_CAPTURE    (WM_USER+2)
 #define WM_CAMSTUDIO_TRAY_TITLE      (WM_USER+3)
 #define WM_CAMSTUDIO_COMMAND         (WM_USER+4)
+#define WM_CAMSTUDIO_PREFLIGHT_START (WM_USER+5)
 
 // Post-recording summary controls (C3). These are runtime dialog-template ids,
 // separate from the settings dialog ids in camstudio_config.h.
@@ -81,6 +82,42 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define CMD_QUIT     2
 #define CMD_SETTINGS 3
 #define CMD_DONATE   4
+#define CMD_PREFLIGHT 5
+
+// C1 pre-flight panel. The panel is idle-time only: its audio preview devices
+// are opened while it is visible and closed before any recording starts.
+#define CAMSTUDIO_PREFLIGHT_AUDIO_TIMER       5
+#define CAMSTUDIO_PREFLIGHT_AUDIO_INTERVAL    100 // msec
+#define CAMSTUDIO_PREFLIGHT_INFO_TIMER        6
+#define CAMSTUDIO_PREFLIGHT_INFO_INTERVAL     2000 // msec
+
+#define ID_PREFLIGHT_MODE       2100
+#define ID_PREFLIGHT_TARGET     2101
+#define ID_PREFLIGHT_REFRESH    2102
+#define ID_PREFLIGHT_REGION     2103
+#define ID_PREFLIGHT_PREVIEW    2104
+#define ID_PREFLIGHT_DETAIL     2105
+#define ID_PREFLIGHT_MIC_ENABLE 2106
+#define ID_PREFLIGHT_MIC_DEVICE 2107
+#define ID_PREFLIGHT_MIC_METER  2108
+#define ID_PREFLIGHT_MIC_STATUS 2109
+#define ID_PREFLIGHT_SYS_ENABLE 2110
+#define ID_PREFLIGHT_SYS_METER  2111
+#define ID_PREFLIGHT_SYS_STATUS 2112
+#define ID_PREFLIGHT_DISK       2113
+#define ID_PREFLIGHT_ENCODER    2114
+#define ID_PREFLIGHT_RESULT     2115
+#define ID_PREFLIGHT_SETTINGS   2116
+#define ID_PREFLIGHT_START      2117
+#define ID_PREFLIGHT_TEST       2118
+#define ID_PREFLIGHT_MODE_LABEL 2119
+#define ID_PREFLIGHT_TARGET_LABEL 2120
+#define ID_PREFLIGHT_CLOSE      2121
+
+#define PREFLIGHT_MAX_MONITORS 16
+#define PREFLIGHT_MAX_WINDOWS  128
+#define PREFLIGHT_SILENCE_MS   2000
+#define PREFLIGHT_SIGNAL_LEVEL 0.004f
 
 // Stop is a sequence of bounded waits. If the encoder thread stops making
 // progress, stop must fail in seconds and keep the unfinished file, not hang.
@@ -272,6 +309,68 @@ static WCHAR gSummaryText[2048];
 static WCHAR gSummaryPath[MAX_PATH];
 static WCHAR gSummaryManifestPath[MAX_PATH];
 
+// C1 pre-flight panel state. Targets are enumerated afresh when the panel opens
+// and when Refresh is pressed; the selected target is stored here so Start uses
+// it even though the foreground window has changed by then.
+typedef struct
+{
+	HMONITOR Handle;
+	RECT Rect;
+	BOOL Primary;
+	WCHAR Label[128];
+} PreflightMonitorInfo;
+
+typedef struct
+{
+	HWND Handle;
+	WCHAR Label[256];
+} PreflightWindowInfo;
+
+static PreflightMonitorInfo gPreflightMonitors[PREFLIGHT_MAX_MONITORS];
+static int gPreflightMonitorCount;
+static PreflightWindowInfo gPreflightWindows[PREFLIGHT_MAX_WINDOWS];
+static int gPreflightWindowCount;
+static HWND gPreflightWindow;
+static HFONT gPreflightFont;
+static HBITMAP gPreflightPreviewBitmap;
+static int gPreflightPreviewWidth;
+static int gPreflightPreviewHeight;
+static RECT gPreflightPreviewHighlight;
+static BOOL gPreflightPreviewHasHighlight;
+static int gPreflightMode;
+static HMONITOR gPreflightMonitor;
+static RECT gPreflightRegion;
+static BOOL gPreflightRegionSelected;
+static HWND gPreflightTargetWindow;
+static AudioCapture gPreflightAudio;
+static AudioCapture gPreflightMicAudio;
+static BOOL gPreflightAudioFailed;
+static BOOL gPreflightMicFailed;
+static float gPreflightSystemLevel;
+static float gPreflightMicLevel;
+static UINT64 gPreflightSystemLastSignal;
+static UINT64 gPreflightMicLastSignal;
+static BOOL gPreflightTestActive;
+static BOOL gPreflightReopenAfterTest;
+static BOOL gPreflightTestSavedLimitLength;
+static BOOL gPreflightTestSavedEnableLimitLength;
+static DWORD gPreflightTestSavedLimitLengthValue;
+static BOOL gPreflightTestSavedEnableLimitSize;
+static WCHAR gPreflightTestPath[MAX_PATH];
+static WCHAR gPreflightTestResult[1024];
+static WCHAR gPreflightStatus[512];
+static float gRecordingSystemAudioPeak;
+static float gRecordingMicAudioPeak;
+
+static void Preflight_Show(void);
+static void Preflight_ShowForHotkey(DWORD Hotkey);
+static void Preflight_Close(void);
+static void ShowHotkeyConflictMessage(void);
+static void Preflight_TestFinished(void);
+static void CaptureWindowHandle(HWND Window);
+static void CaptureMonitorHandle(HMONITOR Monitor);
+static void CaptureRegionTarget(HMONITOR Monitor, const RECT* Rect);
+
 // CLI one-shot exit codes. 0 means the file was saved normally; 1 is a bad
 // command line, 2 means recording could not start, and 3 means the recording
 // ended with a problem (early stop, failed rename/finalize, nothing captured).
@@ -310,6 +409,7 @@ static HBITMAP gRectDarkBitmap;
 static DWORD gRectWidth;
 static DWORD gRectHeight;
 static BOOL gRectSelected;
+static BOOL gRectSelectForPreflight;
 static POINT gRectSelection[2];
 static POINT gRectMousePos;
 static int gRectResize;
@@ -670,16 +770,17 @@ static void ShowFileInFolder(LPCWSTR Filename)
 
 static BOOL BuildRecordingPaths(const SYSTEMTIME* Time)
 {
+	LPCWSTR Suffix = gPreflightTestActive ? L"-preflight-test" : L"";
 	for (UINT Index = 0; Index < 1000; Index++)
 	{
 		WCHAR BaseName[128];
 		if (Index == 0)
 		{
-			StrFormat(BaseName, L"%04u%02u%02u_%02u%02u%02u", Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond);
+			StrFormat(BaseName, L"%04u%02u%02u_%02u%02u%02u%ls", Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond, Suffix);
 		}
 		else
 		{
-			StrFormat(BaseName, L"%04u%02u%02u_%02u%02u%02u_%03u", Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond, Index);
+			StrFormat(BaseName, L"%04u%02u%02u_%02u%02u%02u_%03u%ls", Time->wYear, Time->wMonth, Time->wDay, Time->wHour, Time->wMinute, Time->wSecond, Index, Suffix);
 		}
 
 		WCHAR FinalName[160];
@@ -3454,6 +3555,8 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	gRecordingHaveEndUtc = FALSE;
 	gRecordingSystemAudioOverflow = 0;
 	gRecordingMicAudioOverflow = 0;
+	gRecordingSystemAudioPeak = 0.0f;
+	gRecordingMicAudioPeak = 0.0f;
 
 	LARGE_INTEGER RecordingStartTime;
 	QueryPerformanceCounter(&RecordingStartTime);
@@ -3633,6 +3736,10 @@ static void StopRecording(void)
 		? atomic_load_explicit(&gAudio.OverflowCount, memory_order_relaxed) : 0;
 	gRecordingMicAudioOverflow = gMicAudio.RecordClient
 		? atomic_load_explicit(&gMicAudio.OverflowCount, memory_order_relaxed) : 0;
+	// The pre-flight test reports whether the source was actually moving. Read
+	// the capture thread's peak before the clients are stopped and zeroed.
+	gRecordingSystemAudioPeak = gAudio.RecordClient ? AudioCapture_GetPeakLevel(&gAudio) : 0.0f;
+	gRecordingMicAudioPeak = gMicAudio.RecordClient ? AudioCapture_GetPeakLevel(&gMicAudio) : 0.0f;
 	// Only tear down the audio clients if we actually own them. A timed-out
 	// acquire means the audio thread is still inside them; touching them then
 	// would be a use-after-free, so the recording is abandoned instead.
@@ -3831,6 +3938,11 @@ static void StopRecording(void)
 		}
 	}
 
+	if (gPreflightTestActive)
+	{
+		Preflight_TestFinished();
+	}
+
 	SetWindowPos(gWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE);
 	SetWindowLongW(gWindow, GWL_EXSTYLE, 0);
 
@@ -3904,9 +4016,8 @@ static ID3D11Device* CreateDevice(void)
 	return Device;
 }
 
-static void CaptureWindow(void)
+static void CaptureWindowHandle(HWND Window)
 {
-	HWND Window = GetForegroundWindow();
 	if (Window == NULL)
 	{
 		ShowNotification(L"No window is selected!", L"Cannot Start Recording", NIIF_WARNING);
@@ -3954,12 +4065,13 @@ static void CaptureWindow(void)
 	StartRecording(Device, Window);
 }
 
-static void CaptureMonitor(void)
+static void CaptureWindow(void)
 {
-	POINT Mouse;
-	GetCursorPos(&Mouse);
+	CaptureWindowHandle(GetForegroundWindow());
+}
 
-	HMONITOR Monitor = MonitorFromPoint(Mouse, MONITOR_DEFAULTTONULL);
+static void CaptureMonitorHandle(HMONITOR Monitor)
+{
 	if (Monitor == NULL)
 	{
 		ShowNotification(L"Unknown monitor!", L"Cannot Start Recording", NIIF_WARNING);
@@ -3975,6 +4087,38 @@ static void CaptureMonitor(void)
 	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, Monitor, NULL))
 	{
 		ShowNotification(L"Cannot record selected monitor!", L"Error", NIIF_WARNING);
+		return;
+	}
+
+	StartRecording(Device, NULL);
+}
+
+static void CaptureMonitor(void)
+{
+	POINT Mouse;
+	GetCursorPos(&Mouse);
+	CaptureMonitorHandle(MonitorFromPoint(Mouse, MONITOR_DEFAULTTONULL));
+}
+
+// Start a region capture from a stored monitor-relative rectangle. The panel
+// uses this so the region it previewed is the region Start records.
+static void CaptureRegionTarget(HMONITOR Monitor, const RECT* Rect)
+{
+	if (Monitor == NULL || Rect == NULL || Rect->right <= Rect->left || Rect->bottom <= Rect->top)
+	{
+		ShowNotification(L"The selected region is empty. Choose the region again.", L"Cannot Start Recording", NIIF_WARNING);
+		return;
+	}
+
+	ID3D11Device* Device = CreateDevice();
+	if (!Device)
+	{
+		return;
+	}
+
+	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, Monitor, Rect))
+	{
+		ShowNotification(L"Cannot record monitor!", L"Error", NIIF_WARNING);
 		return;
 	}
 
@@ -4135,6 +4279,1869 @@ static void CaptureRegion(void)
 	}
 }
 
+// --- C1 pre-flight check panel ------------------------------------------------
+
+static int Preflight__Scale(HWND Window, int Value)
+{
+	return MulDiv(Value, (int)Recording__GetWindowDpi(Window), 96);
+}
+
+static void Preflight__CreateFont(HWND Window)
+{
+	if (gPreflightFont != NULL)
+	{
+		DeleteObject(gPreflightFont);
+		gPreflightFont = NULL;
+	}
+
+	int Dpi = (int)Recording__GetWindowDpi(Window);
+	gPreflightFont = CreateFontW(-MulDiv(12, Dpi, 96), 0, 0, 0, FW_NORMAL,
+		FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+}
+
+static HWND Preflight__Control(HWND Window, LPCWSTR Class, LPCWSTR Text, DWORD Style,
+	int Id, int X, int Y, int Width, int Height)
+{
+	HWND Control = CreateWindowExW(0, Class, Text, WS_CHILD | WS_VISIBLE | Style,
+		X, Y, max(0, Width), max(0, Height), Window, (HMENU)(INT_PTR)Id,
+		GetModuleHandleW(NULL), NULL);
+	if (Control != NULL && gPreflightFont != NULL)
+	{
+		SendMessageW(Control, WM_SETFONT, (WPARAM)gPreflightFont, TRUE);
+	}
+	return Control;
+}
+
+static int Preflight__TextHeight(HWND Window, LPCWSTR Text, int Width)
+{
+	if (Text == NULL || Text[0] == 0 || Width <= 0)
+	{
+		return 0;
+	}
+
+	HDC Dc = GetDC(Window);
+	if (Dc == NULL)
+	{
+		return 0;
+	}
+
+	HGDIOBJ OldFont = NULL;
+	if (gPreflightFont != NULL)
+	{
+		OldFont = SelectObject(Dc, gPreflightFont);
+	}
+
+	RECT Rect = { 0, 0, Width, 0 };
+	DrawTextW(Dc, Text, -1, &Rect, DT_CALCRECT | DT_LEFT | DT_NOPREFIX | DT_WORDBREAK | DT_EXPANDTABS);
+
+	if (OldFont != NULL)
+	{
+		SelectObject(Dc, OldFont);
+	}
+	ReleaseDC(Window, Dc);
+
+	return Rect.bottom - Rect.top;
+}
+
+static void Preflight__SetControlText(HWND Window, int Id, LPCWSTR Text)
+{
+	HWND Control = GetDlgItem(Window, Id);
+	if (Control != NULL)
+	{
+		SetWindowTextW(Control, Text != NULL ? Text : L"");
+	}
+}
+
+static BOOL CALLBACK Preflight__EnumMonitorProc(HMONITOR Monitor, HDC Dc, LPRECT Rect, LPARAM Param)
+{
+	UNREFERENCED_PARAMETER(Dc);
+	UNREFERENCED_PARAMETER(Rect);
+	UNREFERENCED_PARAMETER(Param);
+
+	if (gPreflightMonitorCount >= PREFLIGHT_MAX_MONITORS)
+	{
+		return FALSE;
+	}
+
+	MONITORINFOEXW Info = { .cbSize = sizeof(Info) };
+	if (!GetMonitorInfoW(Monitor, (LPMONITORINFO)&Info))
+	{
+		return TRUE;
+	}
+
+	PreflightMonitorInfo* Item = &gPreflightMonitors[gPreflightMonitorCount];
+	ZeroMemory(Item, sizeof(*Item));
+	Item->Handle = Monitor;
+	Item->Rect = Info.rcMonitor;
+	Item->Primary = (Info.dwFlags & MONITORINFOF_PRIMARY) != 0;
+	StrFormat(Item->Label, L"Monitor %d%ls",
+		gPreflightMonitorCount + 1,
+		Item->Primary ? L" (primary)" : L"");
+	gPreflightMonitorCount++;
+	return TRUE;
+}
+
+static BOOL CALLBACK Preflight__EnumWindowProc(HWND Window, LPARAM Param)
+{
+	UNREFERENCED_PARAMETER(Param);
+
+	if (gPreflightWindowCount >= PREFLIGHT_MAX_WINDOWS)
+	{
+		return FALSE;
+	}
+	if (!IsWindowVisible(Window) || IsIconic(Window) || GetWindowTextLengthW(Window) == 0)
+	{
+		return TRUE;
+	}
+
+	LONG ExStyle = GetWindowLongW(Window, GWL_EXSTYLE);
+	if (ExStyle & WS_EX_TOOLWINDOW)
+	{
+		return TRUE;
+	}
+
+	DWORD ProcessId = 0;
+	GetWindowThreadProcessId(Window, &ProcessId);
+	if (ProcessId == 0 || ProcessId == GetCurrentProcessId())
+	{
+		return TRUE;
+	}
+
+	DWORD Affinity = WDA_NONE;
+	if (GetWindowDisplayAffinity(Window, &Affinity) && Affinity != WDA_NONE)
+	{
+		return TRUE;
+	}
+
+	BOOL Cloaked = FALSE;
+	if (SUCCEEDED(DwmGetWindowAttribute(Window, DWMWA_CLOAKED, &Cloaked, sizeof(Cloaked))) && Cloaked)
+	{
+		return TRUE;
+	}
+
+	RECT Rect;
+	if (!GetWindowRect(Window, &Rect) || Rect.right <= Rect.left || Rect.bottom <= Rect.top)
+	{
+		return TRUE;
+	}
+
+	WCHAR Title[200];
+	Title[0] = 0;
+	GetWindowTextW(Window, Title, _countof(Title));
+	if (Title[0] == 0)
+	{
+		return TRUE;
+	}
+
+	WCHAR ProcessPath[MAX_PATH];
+	ProcessPath[0] = 0;
+	HANDLE Process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, ProcessId);
+	if (Process != NULL)
+	{
+		DWORD Size = _countof(ProcessPath);
+		if (!QueryFullProcessImageNameW(Process, 0, ProcessPath, &Size))
+		{
+			ProcessPath[0] = 0;
+		}
+		CloseHandle(Process);
+	}
+
+	PreflightWindowInfo* Item = &gPreflightWindows[gPreflightWindowCount];
+	ZeroMemory(Item, sizeof(*Item));
+	Item->Handle = Window;
+	if (ProcessPath[0] != 0)
+	{
+		StrFormat(Item->Label, L"%ls  (%ls)", Title, PathFindFileNameW(ProcessPath));
+	}
+	else
+	{
+		StrCpyNW(Item->Label, Title, _countof(Item->Label));
+	}
+	gPreflightWindowCount++;
+	return TRUE;
+}
+
+static void Preflight__EnumerateTargets(void)
+{
+	gPreflightMonitorCount = 0;
+	gPreflightWindowCount = 0;
+	EnumDisplayMonitors(NULL, NULL, Preflight__EnumMonitorProc, 0);
+	EnumWindows(Preflight__EnumWindowProc, 0);
+}
+
+static int Preflight__MonitorIndex(HMONITOR Monitor)
+{
+	for (int Index = 0; Index < gPreflightMonitorCount; Index++)
+	{
+		if (gPreflightMonitors[Index].Handle == Monitor)
+		{
+			return Index;
+		}
+	}
+	return -1;
+}
+
+static int Preflight__WindowIndex(HWND Window)
+{
+	for (int Index = 0; Index < gPreflightWindowCount; Index++)
+	{
+		if (gPreflightWindows[Index].Handle == Window)
+		{
+			return Index;
+		}
+	}
+	return -1;
+}
+
+static LPCWSTR Preflight__MonitorLabel(HMONITOR Monitor)
+{
+	int Index = Preflight__MonitorIndex(Monitor);
+	return Index >= 0 ? gPreflightMonitors[Index].Label : L"Unknown monitor";
+}
+
+static LPCWSTR Preflight__WindowLabel(HWND Window)
+{
+	int Index = Preflight__WindowIndex(Window);
+	return Index >= 0 ? gPreflightWindows[Index].Label : L"Unknown window";
+}
+
+static int Preflight__ModeFromCombo(HWND Window)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_MODE);
+	LRESULT Index = Combo != NULL ? SendMessageW(Combo, CB_GETCURSEL, 0, 0) : CB_ERR;
+	if (Index == CB_ERR)
+	{
+		return HOT_RECORD_MONITOR;
+	}
+	LRESULT Data = SendMessageW(Combo, CB_GETITEMDATA, (WPARAM)Index, 0);
+	return Data == CB_ERR ? HOT_RECORD_MONITOR : (int)Data;
+}
+
+static void Preflight__SetModeCombo(HWND Window, int Mode)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_MODE);
+	if (Combo == NULL)
+	{
+		return;
+	}
+
+	SendMessageW(Combo, CB_RESETCONTENT, 0, 0);
+	int MonitorIndex = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Monitor");
+	SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)MonitorIndex, HOT_RECORD_MONITOR);
+	int WindowIndex = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Window");
+	SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)WindowIndex, HOT_RECORD_WINDOW);
+	int RegionIndex = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Region");
+	SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)RegionIndex, HOT_RECORD_REGION);
+
+	LRESULT Select = MonitorIndex;
+	if (Mode == HOT_RECORD_WINDOW) Select = WindowIndex;
+	else if (Mode == HOT_RECORD_REGION) Select = RegionIndex;
+	SendMessageW(Combo, CB_SETCURSEL, (WPARAM)Select, 0);
+}
+
+static void Preflight__PopulateTargetCombo(HWND Window)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_TARGET);
+	if (Combo == NULL)
+	{
+		return;
+	}
+
+	SendMessageW(Combo, CB_RESETCONTENT, 0, 0);
+	int Selected = 0;
+	if (gPreflightMode == HOT_RECORD_MONITOR)
+	{
+		for (int Index = 0; Index < gPreflightMonitorCount; Index++)
+		{
+			int Item = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)gPreflightMonitors[Index].Label);
+			SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)Item, (LPARAM)Index);
+			if (gPreflightMonitors[Index].Handle == gPreflightMonitor) Selected = Item;
+		}
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW)
+	{
+		for (int Index = 0; Index < gPreflightWindowCount; Index++)
+		{
+			int Item = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)gPreflightWindows[Index].Label);
+			SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)Item, (LPARAM)Index);
+			if (gPreflightWindows[Index].Handle == gPreflightTargetWindow) Selected = Item;
+		}
+	}
+
+	if (gPreflightMode == HOT_RECORD_REGION)
+	{
+		SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)(gPreflightRegionSelected ? L"Region selected (see preview)" : L"No region selected"));
+		SendMessageW(Combo, CB_SETITEMDATA, 0, 0);
+		Selected = 0;
+	}
+
+	if (SendMessageW(Combo, CB_GETCOUNT, 0, 0) == 0)
+	{
+		SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"No targets found");
+		Selected = 0;
+	}
+	SendMessageW(Combo, CB_SETCURSEL, (WPARAM)Selected, 0);
+	EnableWindow(Combo, gPreflightMode != HOT_RECORD_REGION);
+	EnableWindow(GetDlgItem(Window, ID_PREFLIGHT_REGION), TRUE);
+}
+
+static void Preflight__SelectDefaultTarget(HWND Window)
+{
+	if (gPreflightMode == HOT_RECORD_MONITOR)
+	{
+		if (gPreflightMonitor == NULL || Preflight__MonitorIndex(gPreflightMonitor) < 0)
+		{
+			POINT Cursor;
+			GetCursorPos(&Cursor);
+			gPreflightMonitor = MonitorFromPoint(Cursor, MONITOR_DEFAULTTOPRIMARY);
+			if (Preflight__MonitorIndex(gPreflightMonitor) < 0 && gPreflightMonitorCount > 0)
+			{
+				gPreflightMonitor = gPreflightMonitors[0].Handle;
+			}
+		}
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW)
+	{
+		if (gPreflightTargetWindow == NULL || Preflight__WindowIndex(gPreflightTargetWindow) < 0)
+		{
+			HWND Foreground = GetForegroundWindow();
+			gPreflightTargetWindow = Preflight__WindowIndex(Foreground) >= 0 ? Foreground : NULL;
+			if (gPreflightTargetWindow == NULL && gPreflightWindowCount > 0)
+			{
+				gPreflightTargetWindow = gPreflightWindows[0].Handle;
+			}
+		}
+	}
+	else if (gPreflightRegionSelected && Preflight__MonitorIndex(gPreflightMonitor) < 0)
+	{
+		gPreflightRegionSelected = FALSE;
+	}
+
+	Preflight__PopulateTargetCombo(Window);
+}
+
+static void Preflight__SyncTargetFromSelection(HWND Window)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_TARGET);
+	if (Combo == NULL)
+	{
+		return;
+	}
+	LRESULT Index = SendMessageW(Combo, CB_GETCURSEL, 0, 0);
+	if (Index == CB_ERR)
+	{
+		return;
+	}
+	LRESULT Data = SendMessageW(Combo, CB_GETITEMDATA, (WPARAM)Index, 0);
+	if (Data == CB_ERR)
+	{
+		return;
+	}
+	int Target = (int)Data;
+	if (gPreflightMode == HOT_RECORD_MONITOR && Target >= 0 && Target < gPreflightMonitorCount)
+	{
+		gPreflightMonitor = gPreflightMonitors[Target].Handle;
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW && Target >= 0 && Target < gPreflightWindowCount)
+	{
+		gPreflightTargetWindow = gPreflightWindows[Target].Handle;
+	}
+}
+
+static void Preflight__TargetInputSize(DWORD* Width, DWORD* Height)
+{
+	*Width = 0;
+	*Height = 0;
+
+	if (gPreflightMode == HOT_RECORD_MONITOR && gPreflightMonitor != NULL)
+	{
+		MONITORINFO Info = { .cbSize = sizeof(Info) };
+		if (GetMonitorInfoW(gPreflightMonitor, &Info))
+		{
+			*Width = Info.rcMonitor.right - Info.rcMonitor.left;
+			*Height = Info.rcMonitor.bottom - Info.rcMonitor.top;
+		}
+	}
+	else if (gPreflightMode == HOT_RECORD_REGION && gPreflightRegionSelected)
+	{
+		*Width = gPreflightRegion.right - gPreflightRegion.left;
+		*Height = gPreflightRegion.bottom - gPreflightRegion.top;
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW && gPreflightTargetWindow != NULL)
+	{
+		RECT Rect = { 0 };
+		if (gConfig.OnlyClientArea)
+		{
+			GetClientRect(gPreflightTargetWindow, &Rect);
+		}
+		else if (FAILED(DwmGetWindowAttribute(gPreflightTargetWindow, DWMWA_EXTENDED_FRAME_BOUNDS, &Rect, sizeof(Rect))))
+		{
+			GetWindowRect(gPreflightTargetWindow, &Rect);
+		}
+		*Width = Rect.right - Rect.left;
+		*Height = Rect.bottom - Rect.top;
+	}
+}
+
+static void Preflight__TargetDetail(WCHAR* Out, size_t Count)
+{
+	if (gPreflightMode == HOT_RECORD_MONITOR && gPreflightMonitor != NULL)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Target: %ls\nWhole-monitor capture.", Preflight__MonitorLabel(gPreflightMonitor));
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW && gPreflightTargetWindow != NULL)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Target: %ls\nWindow capture.", Preflight__WindowLabel(gPreflightTargetWindow));
+	}
+	else if (gPreflightMode == HOT_RECORD_REGION && gPreflightRegionSelected)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Target: region %ldx%ld on %ls.",
+			gPreflightRegion.right - gPreflightRegion.left,
+			gPreflightRegion.bottom - gPreflightRegion.top,
+			Preflight__MonitorLabel(gPreflightMonitor));
+	}
+	else if (gPreflightMode == HOT_RECORD_REGION)
+	{
+		StrCpyW(Out, L"Target: no region selected yet.\nChoose Select region, drag the area, then press Enter.");
+	}
+	else
+	{
+		StrCpyW(Out, L"Target: not selected.");
+	}
+}
+
+static void Preflight__FreePreview(void)
+{
+	if (gPreflightPreviewBitmap != NULL)
+	{
+		DeleteObject(gPreflightPreviewBitmap);
+		gPreflightPreviewBitmap = NULL;
+	}
+	gPreflightPreviewWidth = 0;
+	gPreflightPreviewHeight = 0;
+	gPreflightPreviewHasHighlight = FALSE;
+}
+
+static HBITMAP Preflight__CreateDib(HDC* OutDc, int Width, int Height)
+{
+	if (Width <= 0 || Height <= 0)
+	{
+		return NULL;
+	}
+
+	BITMAPINFO Info = { 0 };
+	Info.bmiHeader.biSize = sizeof(Info.bmiHeader);
+	Info.bmiHeader.biWidth = Width;
+	Info.bmiHeader.biHeight = -Height;
+	Info.bmiHeader.biPlanes = 1;
+	Info.bmiHeader.biBitCount = 32;
+	Info.bmiHeader.biCompression = BI_RGB;
+
+	void* Bits = NULL;
+	HBITMAP Bitmap = CreateDIBSection(NULL, &Info, DIB_RGB_COLORS, &Bits, NULL, 0);
+	if (Bitmap == NULL)
+	{
+		return NULL;
+	}
+
+	HDC Dc = CreateCompatibleDC(NULL);
+	if (Dc == NULL)
+	{
+		DeleteObject(Bitmap);
+		return NULL;
+	}
+	SelectObject(Dc, Bitmap);
+	*OutDc = Dc;
+	return Bitmap;
+}
+
+static void Preflight__CapturePreview(HWND Window)
+{
+	BOOL WasVisible = IsWindowVisible(Window) != FALSE;
+	HWND Focus = GetFocus();
+	Preflight__FreePreview();
+
+	// BitBlt would include this panel when the target is its own monitor. Hide
+	// for the instant of the still capture, then restore focus.
+	if (WasVisible && (gPreflightMode == HOT_RECORD_MONITOR || gPreflightMode == HOT_RECORD_REGION))
+	{
+		ShowWindow(Window, SW_HIDE);
+		DwmFlush();
+	}
+
+	if ((gPreflightMode == HOT_RECORD_MONITOR || gPreflightMode == HOT_RECORD_REGION) && gPreflightMonitor != NULL)
+	{
+		MONITORINFOEXW Info = { .cbSize = sizeof(Info) };
+		if (GetMonitorInfoW(gPreflightMonitor, (LPMONITORINFO)&Info))
+		{
+			int Width = Info.rcMonitor.right - Info.rcMonitor.left;
+			int Height = Info.rcMonitor.bottom - Info.rcMonitor.top;
+			HDC Dc = NULL;
+			HBITMAP Bitmap = Preflight__CreateDib(&Dc, Width, Height);
+			if (Bitmap != NULL)
+			{
+				HDC Screen = CreateDCW(L"DISPLAY", Info.szDevice, NULL, NULL);
+				BOOL Captured = FALSE;
+				if (Screen != NULL)
+				{
+					Captured = BitBlt(Dc, 0, 0, Width, Height, Screen, 0, 0, SRCCOPY);
+					DeleteDC(Screen);
+				}
+				DeleteDC(Dc);
+				if (Captured)
+				{
+					gPreflightPreviewBitmap = Bitmap;
+					gPreflightPreviewWidth = Width;
+					gPreflightPreviewHeight = Height;
+					if (gPreflightMode == HOT_RECORD_REGION && gPreflightRegionSelected)
+					{
+						gPreflightPreviewHighlight = gPreflightRegion;
+						gPreflightPreviewHasHighlight = TRUE;
+					}
+				}
+				else
+				{
+					DeleteObject(Bitmap);
+				}
+			}
+		}
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW && gPreflightTargetWindow != NULL &&
+		IsWindow(gPreflightTargetWindow) && !IsHungAppWindow(gPreflightTargetWindow))
+	{
+		RECT Rect = { 0 };
+		if (FAILED(DwmGetWindowAttribute(gPreflightTargetWindow, DWMWA_EXTENDED_FRAME_BOUNDS, &Rect, sizeof(Rect))))
+		{
+			GetWindowRect(gPreflightTargetWindow, &Rect);
+		}
+		int Width = Rect.right - Rect.left;
+		int Height = Rect.bottom - Rect.top;
+		HDC Dc = NULL;
+		HBITMAP Bitmap = Preflight__CreateDib(&Dc, Width, Height);
+		if (Bitmap != NULL)
+		{
+			BOOL Captured = PrintWindow(gPreflightTargetWindow, Dc, PW_RENDERFULLCONTENT);
+			if (!Captured)
+			{
+				HDC Screen = GetDC(NULL);
+				if (Screen != NULL)
+				{
+					Captured = BitBlt(Dc, 0, 0, Width, Height, Screen, Rect.left, Rect.top, SRCCOPY);
+					ReleaseDC(NULL, Screen);
+				}
+			}
+			DeleteDC(Dc);
+			if (Captured)
+			{
+				gPreflightPreviewBitmap = Bitmap;
+				gPreflightPreviewWidth = Width;
+				gPreflightPreviewHeight = Height;
+			}
+			else
+			{
+				DeleteObject(Bitmap);
+			}
+		}
+	}
+
+	if (WasVisible && (gPreflightMode == HOT_RECORD_MONITOR || gPreflightMode == HOT_RECORD_REGION))
+	{
+		ShowWindow(Window, SW_SHOWNA);
+		if (Focus != NULL)
+		{
+			SetFocus(Focus);
+		}
+	}
+
+	InvalidateRect(GetDlgItem(Window, ID_PREFLIGHT_PREVIEW), NULL, FALSE);
+}
+
+static void Preflight__DrawPreview(HWND Window, const DRAWITEMSTRUCT* Draw)
+{
+	RECT Client;
+	GetClientRect(Draw->hwndItem, &Client);
+	FillRect(Draw->hDC, &Client, GetSysColorBrush(COLOR_WINDOW));
+
+	if (gPreflightPreviewBitmap != NULL && gPreflightPreviewWidth > 0 && gPreflightPreviewHeight > 0)
+	{
+		int ClientWidth = Client.right - Client.left;
+		int ClientHeight = Client.bottom - Client.top;
+		int ScaleWidth = ClientWidth;
+		int ScaleHeight = ScaleWidth * gPreflightPreviewHeight / gPreflightPreviewWidth;
+		if (ScaleHeight > ClientHeight)
+		{
+			ScaleHeight = ClientHeight;
+			ScaleWidth = ScaleHeight * gPreflightPreviewWidth / gPreflightPreviewHeight;
+		}
+		int X = (ClientWidth - ScaleWidth) / 2;
+		int Y = (ClientHeight - ScaleHeight) / 2;
+
+		HDC Mem = CreateCompatibleDC(Draw->hDC);
+		if (Mem != NULL)
+		{
+			HGDIOBJ Old = SelectObject(Mem, gPreflightPreviewBitmap);
+			SetStretchBltMode(Draw->hDC, HALFTONE);
+			SetBrushOrgEx(Draw->hDC, 0, 0, NULL);
+			StretchBlt(Draw->hDC, X, Y, ScaleWidth, ScaleHeight, Mem, 0, 0,
+				gPreflightPreviewWidth, gPreflightPreviewHeight, SRCCOPY);
+			SelectObject(Mem, Old);
+			DeleteDC(Mem);
+		}
+
+		if (gPreflightPreviewHasHighlight)
+		{
+			int Left = X + MulDiv(gPreflightPreviewHighlight.left, ScaleWidth, gPreflightPreviewWidth);
+			int Top = Y + MulDiv(gPreflightPreviewHighlight.top, ScaleHeight, gPreflightPreviewHeight);
+			int Right = X + MulDiv(gPreflightPreviewHighlight.right, ScaleWidth, gPreflightPreviewWidth);
+			int Bottom = Y + MulDiv(gPreflightPreviewHighlight.bottom, ScaleHeight, gPreflightPreviewHeight);
+			HPEN Pen = CreatePen(PS_SOLID, max(1, Preflight__Scale(Window, 2)), RGB(220, 40, 40));
+			HGDIOBJ OldPen = SelectObject(Draw->hDC, Pen);
+			HGDIOBJ OldBrush = SelectObject(Draw->hDC, GetStockObject(NULL_BRUSH));
+			Rectangle(Draw->hDC, Left, Top, Right, Bottom);
+			SelectObject(Draw->hDC, OldBrush);
+			SelectObject(Draw->hDC, OldPen);
+			DeleteObject(Pen);
+		}
+	}
+	else
+	{
+		SetBkMode(Draw->hDC, TRANSPARENT);
+		SetTextColor(Draw->hDC, GetSysColor(COLOR_GRAYTEXT));
+		DrawTextW(Draw->hDC, L"Preview unavailable", -1, &Client,
+			DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+	}
+
+	FrameRect(Draw->hDC, &Client, GetSysColorBrush(COLOR_3DSHADOW));
+}
+
+static void Preflight__DrawMeter(const DRAWITEMSTRUCT* Draw, float Level)
+{
+	RECT Client;
+	GetClientRect(Draw->hwndItem, &Client);
+	FillRect(Draw->hDC, &Client, GetSysColorBrush(COLOR_WINDOW));
+
+	if (Level > 0.0f)
+	{
+		if (Level > 1.0f)
+		{
+			Level = 1.0f;
+		}
+		RECT Fill = Client;
+		Fill.left += 1;
+		Fill.top += 1;
+		Fill.bottom -= 1;
+		Fill.right = Fill.left + (LONG)((Client.right - Client.left - 2) * Level);
+		FillRect(Draw->hDC, &Fill, GetSysColorBrush(COLOR_HIGHLIGHT));
+	}
+
+	FrameRect(Draw->hDC, &Client, GetSysColorBrush(COLOR_3DSHADOW));
+}
+
+static void Preflight__DrainAudio(AudioCapture* Capture)
+{
+	if (Capture == NULL || Capture->RecordClient == NULL)
+	{
+		return;
+	}
+	AudioCaptureData Data;
+	int Guard = 0;
+	while (AudioCapture_GetData(Capture, &Data, 0))
+	{
+		AudioCapture_ReleaseData(Capture, &Data);
+		if (++Guard > 1000)
+		{
+			break;
+		}
+	}
+}
+
+static void Preflight__StopAudio(void)
+{
+	if (gPreflightAudio.RecordClient != NULL)
+	{
+		AudioCapture_Stop(&gPreflightAudio);
+		ZeroMemory(&gPreflightAudio, sizeof(gPreflightAudio));
+	}
+	if (gPreflightMicAudio.RecordClient != NULL)
+	{
+		AudioCapture_Stop(&gPreflightMicAudio);
+		ZeroMemory(&gPreflightMicAudio, sizeof(gPreflightMicAudio));
+	}
+}
+
+static void Preflight__OpenAudio(HWND Window)
+{
+	Preflight__StopAudio();
+	gPreflightAudioFailed = FALSE;
+	gPreflightMicFailed = FALSE;
+	gPreflightSystemLevel = 0.0f;
+	gPreflightMicLevel = 0.0f;
+	UINT64 Now = NowQpc();
+	gPreflightSystemLastSignal = Now;
+	gPreflightMicLastSignal = Now;
+
+	if (gConfig.CaptureAudio)
+	{
+		ZeroMemory(&gPreflightAudio, sizeof(gPreflightAudio));
+		HWND ApplicationWindow = NULL;
+		if (gConfig.ApplicationLocalAudio && AudioCapture_CanCaptureApplicationLocal() &&
+			gPreflightMode == HOT_RECORD_WINDOW && gPreflightTargetWindow != NULL)
+		{
+			ApplicationWindow = gPreflightTargetWindow;
+		}
+		if (!AudioCapture_Start(&gPreflightAudio, ApplicationWindow))
+		{
+			// A target process with no audio session can refuse process
+			// loopback. Fall back to the normal system mix for the meter; the
+			// recording still uses the configured application-local setting.
+			if (ApplicationWindow != NULL)
+			{
+				ZeroMemory(&gPreflightAudio, sizeof(gPreflightAudio));
+				if (AudioCapture_Start(&gPreflightAudio, NULL))
+				{
+					ApplicationWindow = NULL;
+				}
+			}
+			if (ApplicationWindow != NULL || gPreflightAudio.RecordClient == NULL)
+			{
+				gPreflightAudioFailed = TRUE;
+				ZeroMemory(&gPreflightAudio, sizeof(gPreflightAudio));
+			}
+		}
+	}
+
+	if (gConfig.CaptureMicrophone)
+	{
+		ZeroMemory(&gPreflightMicAudio, sizeof(gPreflightMicAudio));
+		LPCWSTR DeviceId = gConfig.MicrophoneDeviceId[0] != 0 ? gConfig.MicrophoneDeviceId : NULL;
+		if (!AudioCapture_StartMicrophone(&gPreflightMicAudio, DeviceId, NULL))
+		{
+			gPreflightMicFailed = TRUE;
+			ZeroMemory(&gPreflightMicAudio, sizeof(gPreflightMicAudio));
+		}
+	}
+
+	UNREFERENCED_PARAMETER(Window);
+}
+
+static void Preflight__FormatAudioStatus(WCHAR* Out, size_t Count, BOOL Enabled, BOOL Failed,
+	float Level, UINT64 LastSignal, BOOL Microphone)
+{
+	if (!Enabled)
+	{
+		StrCpyW(Out, L"Off");
+	}
+	else if (Failed)
+	{
+		StrCpyW(Out, Microphone ? L"Unavailable - choose another device" : L"Unavailable");
+	}
+	else if (ElapsedMsSince(LastSignal) >= PREFLIGHT_SILENCE_MS)
+	{
+		StrCpyW(Out, Microphone ? L"No sound detected - check the microphone" : L"No audio playing");
+	}
+	else if (Level > 0.00001f)
+	{
+		float Db = 20.0f * log10f(Level);
+		if (Db < -60.0f)
+		{
+			Db = -60.0f;
+		}
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%.0f dBFS", Db);
+	}
+	else
+	{
+		StrCpyW(Out, L"Listening...");
+	}
+}
+
+static void Preflight__UpdateAudio(HWND Window)
+{
+	float SystemPeak = 0.0f;
+	float MicPeak = 0.0f;
+
+	if (gPreflightAudio.RecordClient != NULL)
+	{
+		Preflight__DrainAudio(&gPreflightAudio);
+		SystemPeak = AudioCapture_GetPeakLevel(&gPreflightAudio);
+	}
+	if (gPreflightMicAudio.RecordClient != NULL)
+	{
+		Preflight__DrainAudio(&gPreflightMicAudio);
+		MicPeak = AudioCapture_GetPeakLevel(&gPreflightMicAudio);
+		float Gain = (float)min(200, gConfig.MicrophoneVolume) / 100.0f;
+		MicPeak *= Gain;
+	}
+
+	if (SystemPeak > PREFLIGHT_SIGNAL_LEVEL)
+	{
+		gPreflightSystemLastSignal = NowQpc();
+	}
+	if (MicPeak > PREFLIGHT_SIGNAL_LEVEL)
+	{
+		gPreflightMicLastSignal = NowQpc();
+	}
+
+	gPreflightSystemLevel = fmaxf(SystemPeak, gPreflightSystemLevel * 0.72f);
+	gPreflightMicLevel = fmaxf(MicPeak, gPreflightMicLevel * 0.72f);
+
+	WCHAR Text[160];
+	Preflight__FormatAudioStatus(Text, _countof(Text), gConfig.CaptureAudio, gPreflightAudioFailed,
+		gPreflightSystemLevel, gPreflightSystemLastSignal, FALSE);
+	Preflight__SetControlText(Window, ID_PREFLIGHT_SYS_STATUS, Text);
+	Preflight__FormatAudioStatus(Text, _countof(Text), gConfig.CaptureMicrophone, gPreflightMicFailed,
+		gPreflightMicLevel, gPreflightMicLastSignal, TRUE);
+	Preflight__SetControlText(Window, ID_PREFLIGHT_MIC_STATUS, Text);
+
+	InvalidateRect(GetDlgItem(Window, ID_PREFLIGHT_SYS_METER), NULL, FALSE);
+	InvalidateRect(GetDlgItem(Window, ID_PREFLIGHT_MIC_METER), NULL, FALSE);
+}
+
+static void Preflight__FormatDuration(UINT64 Seconds, WCHAR* Out, size_t Count)
+{
+	if (Seconds >= 3600)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"about %llu h %llu min",
+			(unsigned long long)(Seconds / 3600),
+			(unsigned long long)((Seconds % 3600) / 60));
+	}
+	else if (Seconds >= 60)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"about %llu min",
+			(unsigned long long)(Seconds / 60));
+	}
+	else
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"about %llu s",
+			(unsigned long long)Seconds);
+	}
+}
+
+static void Preflight__BuildDiskText(WCHAR* Out, size_t Count)
+{
+	UINT64 FreeBytes = 0;
+	DWORD Error = ERROR_SUCCESS;
+	BOOL HaveFree = QueryDiskFreeBytes(gConfig.OutputFolder, &FreeBytes, &Error);
+	WCHAR FreeText[64] = L"unknown";
+	if (HaveFree)
+	{
+		FormatDiskSpace(FreeBytes, FreeText, _countof(FreeText));
+	}
+
+	UINT64 GuardBytes = DiskGuardEnabled() ? DiskGuardBytes() : 0;
+	UINT64 UsableBytes = HaveFree && FreeBytes > GuardBytes ? FreeBytes - GuardBytes : 0;
+	BOOL AudioOn = gConfig.CaptureAudio || gConfig.CaptureMicrophone;
+	BOOL AudioFixed = gConfig.AudioCodec == CONFIG_AUDIO_AAC;
+	double Kilobits = (double)gConfig.VideoBitrate;
+	if (AudioOn && AudioFixed)
+	{
+		Kilobits += (double)gConfig.AudioBitrate;
+	}
+
+	WCHAR Estimate[64] = L"unknown";
+	if (HaveFree && Kilobits > 0.0)
+	{
+		UINT64 Seconds = (UINT64)((double)UsableBytes * 8.0 / (Kilobits * 1000.0));
+		Preflight__FormatDuration(Seconds, Estimate, _countof(Estimate));
+	}
+
+	WCHAR GuardText[64] = L"off";
+	if (DiskGuardEnabled())
+	{
+		FormatDiskSpace(GuardBytes, GuardText, _countof(GuardText));
+	}
+
+	WCHAR Text[2048];
+	if (!HaveFree)
+	{
+		WCHAR ErrorText[320];
+		FormatDiskError(Error, ErrorText, _countof(ErrorText));
+		_snwprintf_s(Text, _countof(Text), _TRUNCATE,
+			L"Disk and time\nFolder: %ls\nFree space: could not be checked (%ls)\nGuard: %ls",
+			gConfig.OutputFolder, ErrorText, GuardText);
+	}
+	else
+	{
+		_snwprintf_s(Text, _countof(Text), _TRUNCATE,
+			L"Disk and time\nFolder: %ls\nFree space: %ls\nDisk guard: %ls (reserved)\nEstimated recording time: %ls\n"
+			L"Assumes a constant %u kbit/s video bitrate%ls. Container overhead and any file-size limit are not included.",
+			gConfig.OutputFolder, FreeText, GuardText, Estimate,
+			gConfig.VideoBitrate,
+			AudioOn && AudioFixed ? L" and the configured AAC audio bitrate" : L"");
+	}
+
+	if (AudioOn && !AudioFixed)
+	{
+		StrCpyW(Text + lstrlenW(Text), L"\nFLAC has no fixed bitrate, so the estimate uses video bitrate only and may overestimate.");
+	}
+	if (!AudioOn)
+	{
+		StrCpyW(Text + lstrlenW(Text), L"\nAudio is off.");
+	}
+	if (gConfig.EnableLimitLength && gConfig.LimitLength > 0)
+	{
+		WCHAR Limit[128];
+		StrFormat(Limit, L"\nThe %u-second recording limit may stop earlier.", gConfig.LimitLength);
+		StrCpyW(Text + lstrlenW(Text), Limit);
+	}
+	StrCpyNW(Out, Text, (int)Count);
+}
+
+static void Preflight__BuildEncoderText(WCHAR* Out, size_t Count)
+{
+	DWORD InputWidth = 0;
+	DWORD InputHeight = 0;
+	Preflight__TargetInputSize(&InputWidth, &InputHeight);
+
+	DWORD OutputWidth = InputWidth;
+	DWORD OutputHeight = InputHeight;
+	if (InputWidth > 0 && InputHeight > 0)
+	{
+		Encoder_ComputeOutputSize(InputWidth, InputHeight,
+			gConfig.VideoMaxWidth, gConfig.VideoMaxHeight, &OutputWidth, &OutputHeight);
+	}
+
+	WCHAR Fps[64];
+	if (gConfig.VideoMaxFramerate > 0)
+	{
+		StrFormat(Fps, L"%u fps (max)", gConfig.VideoMaxFramerate);
+	}
+	else
+	{
+		HMONITOR Monitor = NULL;
+		if (gPreflightMode == HOT_RECORD_MONITOR)
+		{
+			Monitor = gPreflightMonitor;
+		}
+		else if (gPreflightMode == HOT_RECORD_WINDOW && gPreflightTargetWindow != NULL)
+		{
+			Monitor = MonitorFromWindow(gPreflightTargetWindow, MONITOR_DEFAULTTONEAREST);
+		}
+		else if (gPreflightMode == HOT_RECORD_REGION)
+		{
+			Monitor = gPreflightMonitor;
+		}
+
+		MONITORINFOEXW Info = { .cbSize = sizeof(Info) };
+		DEVMODEW Mode = { .dmSize = sizeof(Mode) };
+		if (Monitor != NULL && GetMonitorInfoW(Monitor, (LPMONITORINFO)&Info) &&
+			EnumDisplaySettingsW(Info.szDevice, ENUM_CURRENT_SETTINGS, &Mode) && Mode.dmDisplayFrequency > 1)
+		{
+			StrFormat(Fps, L"automatic (display, %u Hz)", Mode.dmDisplayFrequency);
+		}
+		else
+		{
+			StrCpyW(Fps, L"automatic (display rate)");
+		}
+	}
+
+	WCHAR SizeText[64] = L"unknown target size";
+	if (OutputWidth > 0 && OutputHeight > 0)
+	{
+		StrFormat(SizeText, L"%ux%u", OutputWidth, OutputHeight);
+	}
+
+	_snwprintf_s(Out, Count, _TRUNCATE,
+		L"Encoder\n%ls (%ls), %ls\n%ls at %ls, %u kbit/s\nContainer: %ls",
+		Recording__VideoCodecName(gConfig.VideoCodec),
+		Recording__ProfileName(gConfig.VideoProfile),
+		gConfig.HardwareEncoder ? L"GPU encoder requested" : L"software encoder",
+		SizeText, Fps, gConfig.VideoBitrate,
+		OutputUsesFragmentedContainer() ? L"fragmented MP4" : L"standard MP4");
+}
+
+static void Preflight__RefreshTexts(HWND Window)
+{
+	WCHAR Detail[512];
+	Preflight__TargetDetail(Detail, _countof(Detail));
+	Preflight__SetControlText(Window, ID_PREFLIGHT_DETAIL, Detail);
+
+	WCHAR Disk[2048];
+	Preflight__BuildDiskText(Disk, _countof(Disk));
+	Preflight__SetControlText(Window, ID_PREFLIGHT_DISK, Disk);
+
+	WCHAR Encoder[512];
+	Preflight__BuildEncoderText(Encoder, _countof(Encoder));
+	Preflight__SetControlText(Window, ID_PREFLIGHT_ENCODER, Encoder);
+
+	Preflight__SetControlText(Window, ID_PREFLIGHT_RESULT, gPreflightTestResult);
+	CheckDlgButton(Window, ID_PREFLIGHT_MIC_ENABLE, gConfig.CaptureMicrophone);
+	CheckDlgButton(Window, ID_PREFLIGHT_SYS_ENABLE, gConfig.CaptureAudio);
+	Preflight__UpdateAudio(Window);
+}
+
+static void Preflight__Layout(HWND Window)
+{
+	int Pad = Preflight__Scale(Window, 10);
+	int Gap = Preflight__Scale(Window, 6);
+	int Row = Preflight__Scale(Window, 20);
+	int LabelWidth = Preflight__Scale(Window, 58);
+	int MeterHeight = Preflight__Scale(Window, 14);
+	int LeftWidth = Preflight__Scale(Window, 240);
+	int RightWidth = Preflight__Scale(Window, 420);
+	int ButtonHeight = Preflight__Scale(Window, 28);
+	int PreviewHeight = LeftWidth * 9 / 16;
+
+	RECT ClientFrame;
+	RECT WindowFrame;
+	GetClientRect(Window, &ClientFrame);
+	GetWindowRect(Window, &WindowFrame);
+	int FrameWidth = (WindowFrame.right - WindowFrame.left) - ClientFrame.right;
+	int FrameHeight = (WindowFrame.bottom - WindowFrame.top) - ClientFrame.bottom;
+
+	int LeftX = Pad;
+	int RightX = Pad + LeftWidth + Gap;
+	int Y = Pad;
+
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MODE_LABEL), NULL, LeftX, Y,
+		LabelWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_TARGET_LABEL), NULL, LeftX, Y + Row + Gap,
+		LabelWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MODE), NULL, LeftX + LabelWidth, Y,
+		LeftWidth - LabelWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_TARGET), NULL, LeftX + LabelWidth, Y + Row + Gap,
+		LeftWidth - LabelWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_REGION), NULL, LeftX, Y + 2 * (Row + Gap),
+		Preflight__Scale(Window, 120), Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_REFRESH), NULL,
+		LeftX + Preflight__Scale(Window, 128), Y + 2 * (Row + Gap),
+		Preflight__Scale(Window, 90), Row, SWP_NOZORDER | SWP_NOACTIVATE);
+
+	int PreviewY = Y + 3 * (Row + Gap);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_PREVIEW), NULL, LeftX, PreviewY,
+		LeftWidth, PreviewHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+	WCHAR Detail[512];
+	GetDlgItemTextW(Window, ID_PREFLIGHT_DETAIL, Detail, _countof(Detail));
+	int DetailHeight = Preflight__TextHeight(Window, Detail, LeftWidth - 2) + Preflight__Scale(Window, 4);
+	if (DetailHeight < Row)
+	{
+		DetailHeight = Row;
+	}
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_DETAIL), NULL, LeftX,
+		PreviewY + PreviewHeight + Gap, LeftWidth, DetailHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	int LeftBottom = PreviewY + PreviewHeight + Gap + DetailHeight;
+
+	WCHAR Encoder[512];
+	GetDlgItemTextW(Window, ID_PREFLIGHT_ENCODER, Encoder, _countof(Encoder));
+	int EncoderHeight = Preflight__TextHeight(Window, Encoder, LeftWidth) + Preflight__Scale(Window, 4);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_ENCODER), NULL, LeftX, LeftBottom + Gap,
+		LeftWidth, EncoderHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	LeftBottom += Gap + EncoderHeight;
+
+	int RightY = Pad;
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MIC_ENABLE), NULL, RightX, RightY,
+		RightWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MIC_DEVICE), NULL, RightX, RightY + Row,
+		RightWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MIC_METER), NULL, RightX, RightY + 2 * Row + Preflight__Scale(Window, 4),
+		RightWidth, MeterHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MIC_STATUS), NULL, RightX, RightY + 2 * Row + MeterHeight + Preflight__Scale(Window, 8),
+		RightWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	RightY += 3 * Row + MeterHeight + Preflight__Scale(Window, 8);
+
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_SYS_ENABLE), NULL, RightX, RightY,
+		RightWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_SYS_METER), NULL, RightX, RightY + Row + Preflight__Scale(Window, 4),
+		RightWidth, MeterHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_SYS_STATUS), NULL, RightX, RightY + Row + MeterHeight + Preflight__Scale(Window, 8),
+		RightWidth, Row, SWP_NOZORDER | SWP_NOACTIVATE);
+	RightY += 2 * Row + MeterHeight + Preflight__Scale(Window, 8);
+
+	WCHAR Disk[2048];
+	GetDlgItemTextW(Window, ID_PREFLIGHT_DISK, Disk, _countof(Disk));
+	int DiskHeight = Preflight__TextHeight(Window, Disk, RightWidth) + Preflight__Scale(Window, 4);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_DISK), NULL, RightX, RightY,
+		RightWidth, DiskHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	RightY += DiskHeight + Preflight__Scale(Window, 6);
+	int RightBottom = RightY;
+
+	int ClientWidth = Pad + LeftWidth + Gap + RightWidth + Pad;
+	int BodyBottom = max(LeftBottom, RightBottom);
+
+	WCHAR Result[1024];
+	GetDlgItemTextW(Window, ID_PREFLIGHT_RESULT, Result, _countof(Result));
+	int ResultHeight = Preflight__TextHeight(Window, Result, ClientWidth - 2 * Pad);
+	if (ResultHeight > 0)
+	{
+		ResultHeight += Preflight__Scale(Window, 4);
+	}
+	int ResultY = BodyBottom + (ResultHeight > 0 ? Gap : 0);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_RESULT), NULL, Pad, ResultY,
+		ClientWidth - 2 * Pad, ResultHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	if (ResultHeight > 0)
+	{
+		BodyBottom = ResultY + ResultHeight;
+	}
+
+	int ButtonY = BodyBottom + Gap;
+	int ButtonX = ClientWidth - Pad;
+	int CloseWidth = Preflight__Scale(Window, 80);
+	int SettingsWidth = Preflight__Scale(Window, 100);
+	int TestWidth = Preflight__Scale(Window, 140);
+	int StartWidth = Preflight__Scale(Window, 150);
+	ButtonX -= CloseWidth;
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_CLOSE), NULL, ButtonX, ButtonY,
+		CloseWidth, ButtonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	ButtonX -= Gap + SettingsWidth;
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_SETTINGS), NULL, ButtonX, ButtonY,
+		SettingsWidth, ButtonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	ButtonX -= Gap + TestWidth;
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_TEST), NULL, ButtonX, ButtonY,
+		TestWidth, ButtonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+	ButtonX -= Gap + StartWidth;
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_START), NULL, ButtonX, ButtonY,
+		StartWidth, ButtonHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+
+	int ClientHeight = ButtonY + ButtonHeight + Pad;
+	int WindowWidth = ClientWidth + FrameWidth;
+	int WindowHeight = ClientHeight + FrameHeight;
+
+	POINT Cursor;
+	GetCursorPos(&Cursor);
+	MONITORINFO Info = { .cbSize = sizeof(Info) };
+	HMONITOR Monitor = MonitorFromPoint(Cursor, MONITOR_DEFAULTTONEAREST);
+	int CenterX = 0;
+	int CenterY = 0;
+	if (Monitor != NULL && GetMonitorInfoW(Monitor, &Info))
+	{
+		int WorkWidth = Info.rcWork.right - Info.rcWork.left;
+		int WorkHeight = Info.rcWork.bottom - Info.rcWork.top;
+		CenterX = Info.rcWork.left + max(0, (WorkWidth - WindowWidth) / 2);
+		CenterY = Info.rcWork.top + max(0, (WorkHeight - WindowHeight) / 2);
+	}
+	SetWindowPos(Window, NULL, CenterX, CenterY, WindowWidth, WindowHeight, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void Preflight__CreateControls(HWND Window)
+{
+	Preflight__CreateFont(Window);
+	SendMessageW(Window, WM_SETFONT, (WPARAM)gPreflightFont, TRUE);
+
+	Preflight__Control(Window, WC_STATIC, L"Mode:", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_MODE_LABEL, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"Target:", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_TARGET_LABEL, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+		ID_PREFLIGHT_MODE, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+		ID_PREFLIGHT_TARGET, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_BUTTON, L"Select region...", WS_TABSTOP | BS_PUSHBUTTON,
+		ID_PREFLIGHT_REGION, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_BUTTON, L"Refresh", WS_TABSTOP | BS_PUSHBUTTON,
+		ID_PREFLIGHT_REFRESH, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_OWNERDRAW, ID_PREFLIGHT_PREVIEW, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_DETAIL, 0, 0, 0, 0);
+
+	Preflight__Control(Window, WC_BUTTON, L"Microphone", WS_TABSTOP | BS_AUTOCHECKBOX,
+		ID_PREFLIGHT_MIC_ENABLE, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_COMBOBOX, L"", CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP,
+		ID_PREFLIGHT_MIC_DEVICE, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_OWNERDRAW, ID_PREFLIGHT_MIC_METER, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_MIC_STATUS, 0, 0, 0, 0);
+
+	Preflight__Control(Window, WC_BUTTON, L"System audio", WS_TABSTOP | BS_AUTOCHECKBOX,
+		ID_PREFLIGHT_SYS_ENABLE, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_OWNERDRAW, ID_PREFLIGHT_SYS_METER, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_SYS_STATUS, 0, 0, 0, 0);
+
+	Preflight__Control(Window, WC_STATIC, L"", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_DISK, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_ENCODER, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_STATIC, L"", SS_LEFT | SS_NOPREFIX, ID_PREFLIGHT_RESULT, 0, 0, 0, 0);
+
+	Preflight__Control(Window, WC_BUTTON, L"Settings...", WS_TABSTOP | BS_PUSHBUTTON,
+		ID_PREFLIGHT_SETTINGS, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_BUTTON, L"Test 5 seconds", WS_TABSTOP | BS_PUSHBUTTON,
+		ID_PREFLIGHT_TEST, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_BUTTON, L"Start recording", WS_TABSTOP | BS_DEFPUSHBUTTON,
+		ID_PREFLIGHT_START, 0, 0, 0, 0);
+	Preflight__Control(Window, WC_BUTTON, L"Close", WS_TABSTOP | BS_PUSHBUTTON,
+		ID_PREFLIGHT_CLOSE, 0, 0, 0, 0);
+
+	// The two labels are siblings of their combo boxes and are positioned in
+	// Preflight__Layout with the rest of the controls.
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_MODE_LABEL), NULL, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(GetDlgItem(Window, ID_PREFLIGHT_TARGET_LABEL), NULL, 0, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void Preflight__FreeMicDevices(HWND Window);
+
+static void Preflight__PopulateMicDevices(HWND Window)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_MIC_DEVICE);
+	if (Combo == NULL)
+	{
+		return;
+	}
+
+	Preflight__FreeMicDevices(Window);
+	SendMessageW(Combo, CB_RESETCONTENT, 0, 0);
+	int DefaultItem = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)L"Default microphone");
+	SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)DefaultItem, 0);
+
+	LPWSTR Names[64] = { 0 };
+	LPWSTR Ids[64] = { 0 };
+	DWORD Count = AudioCapture_EnumerateMicrophones(Names, Ids, _countof(Names));
+	int Selected = DefaultItem;
+	for (DWORD Index = 0; Index < Count; Index++)
+	{
+		if (Names[Index] == NULL)
+		{
+			if (Ids[Index] != NULL)
+			{
+				CoTaskMemFree(Ids[Index]);
+			}
+			continue;
+		}
+		int Item = (int)SendMessageW(Combo, CB_ADDSTRING, 0, (LPARAM)Names[Index]);
+		SendMessageW(Combo, CB_SETITEMDATA, (WPARAM)Item, (LPARAM)Ids[Index]);
+		if (gConfig.MicrophoneDeviceId[0] != 0 && Ids[Index] != NULL &&
+			lstrcmpW(Ids[Index], gConfig.MicrophoneDeviceId) == 0)
+		{
+			Selected = Item;
+		}
+		if (Names[Index] != NULL)
+		{
+			CoTaskMemFree(Names[Index]);
+		}
+	}
+	SendMessageW(Combo, CB_SETCURSEL, (WPARAM)Selected, 0);
+}
+
+static void Preflight__FreeMicDevices(HWND Window)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_MIC_DEVICE);
+	if (Combo == NULL)
+	{
+		return;
+	}
+	LRESULT Count = SendMessageW(Combo, CB_GETCOUNT, 0, 0);
+	for (LRESULT Index = 1; Index < Count; Index++)
+	{
+		LPWSTR Id = (LPWSTR)SendMessageW(Combo, CB_GETITEMDATA, (WPARAM)Index, 0);
+		if (Id != NULL && Id != (LPWSTR)CB_ERR)
+		{
+			CoTaskMemFree(Id);
+		}
+	}
+}
+
+static void Preflight__SaveConfig(void)
+{
+	Config_Save(&gConfig, gConfigPath);
+}
+
+static void Preflight__RefreshAll(HWND Window)
+{
+	Preflight__SyncTargetFromSelection(Window);
+	Preflight__RefreshTexts(Window);
+	Preflight__CapturePreview(Window);
+	Preflight__Layout(Window);
+}
+
+static void Preflight__RefreshTargets(HWND Window)
+{
+	HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_TARGET);
+	LRESULT Index = Combo != NULL ? SendMessageW(Combo, CB_GETCURSEL, 0, 0) : CB_ERR;
+	HMONITOR SelectedMonitor = gPreflightMonitor;
+	HWND SelectedWindow = gPreflightTargetWindow;
+	if (Index != CB_ERR)
+	{
+		LRESULT Data = SendMessageW(Combo, CB_GETITEMDATA, (WPARAM)Index, 0);
+		if (Data != CB_ERR)
+		{
+			int Target = (int)Data;
+			if (gPreflightMode == HOT_RECORD_MONITOR && Target >= 0 && Target < gPreflightMonitorCount)
+			{
+				SelectedMonitor = gPreflightMonitors[Target].Handle;
+			}
+			else if (gPreflightMode == HOT_RECORD_WINDOW && Target >= 0 && Target < gPreflightWindowCount)
+			{
+				SelectedWindow = gPreflightWindows[Target].Handle;
+			}
+		}
+	}
+
+	Preflight__EnumerateTargets();
+	gPreflightMonitor = SelectedMonitor;
+	gPreflightTargetWindow = SelectedWindow;
+	Preflight__SelectDefaultTarget(Window);
+	Preflight__RefreshAll(Window);
+}
+
+static void Preflight__RestoreTestLimits(void)
+{
+	gConfig.EnableLimitLength = gPreflightTestSavedEnableLimitLength;
+	gConfig.LimitLength = gPreflightTestSavedLimitLengthValue;
+	gConfig.EnableLimitSize = gPreflightTestSavedEnableLimitSize;
+}
+
+static void Preflight__StartCapture(HWND Window, BOOL Test)
+{
+	if (gRecording)
+	{
+		return;
+	}
+
+	if (gPreflightMode == HOT_RECORD_MONITOR && gPreflightMonitor == NULL)
+	{
+		StrCpyW(gPreflightTestResult, L"Choose a monitor before starting.");
+		Preflight__RefreshAll(Window);
+		return;
+	}
+	if (gPreflightMode == HOT_RECORD_WINDOW &&
+		(gPreflightTargetWindow == NULL || !IsWindow(gPreflightTargetWindow) || !IsWindowVisible(gPreflightTargetWindow)))
+	{
+		StrCpyW(gPreflightTestResult, L"The selected window is no longer available. Choose Refresh and pick another window.");
+		Preflight__RefreshAll(Window);
+		return;
+	}
+	if (gPreflightMode == HOT_RECORD_REGION &&
+		(!gPreflightRegionSelected || gPreflightRegion.right <= gPreflightRegion.left || gPreflightRegion.bottom <= gPreflightRegion.top))
+	{
+		StrCpyW(gPreflightTestResult, L"Choose Select region, drag the area, then press Enter before starting.");
+		Preflight__RefreshAll(Window);
+		return;
+	}
+
+	gPreflightTestActive = Test;
+	gPreflightReopenAfterTest = FALSE;
+	gPreflightTestPath[0] = 0;
+	gPreflightTestResult[0] = 0;
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Trace[128];
+		StrFormat(Trace, L"preflight.start mode=%d test=%d", gPreflightMode, Test ? 1 : 0);
+		AppendStopTrace(Trace);
+	}
+#endif
+
+	if (Test)
+	{
+		gPreflightTestSavedEnableLimitLength = gConfig.EnableLimitLength;
+		gPreflightTestSavedLimitLengthValue = gConfig.LimitLength;
+		gPreflightTestSavedEnableLimitSize = gConfig.EnableLimitSize;
+		gConfig.EnableLimitLength = TRUE;
+		gConfig.LimitLength = 5;
+		gConfig.EnableLimitSize = FALSE;
+		gPreflightReopenAfterTest = TRUE;
+	}
+
+	Preflight__StopAudio();
+	gRecordingCaptureMode = gPreflightMode;
+	Preflight_Close();
+
+	// Start after the dialog has gone and its WM_COMMAND has returned. WGC
+	// item creation fails if it is invoked from inside the dialog teardown.
+	PostMessageW(gWindow, WM_CAMSTUDIO_PREFLIGHT_START, (WPARAM)(Test ? 1 : 0), 0);
+}
+
+static void Preflight__StartPosted(BOOL Test)
+{
+	if (gAppClosing || gRecording)
+	{
+		if (Test)
+		{
+			Preflight__RestoreTestLimits();
+			gPreflightTestActive = FALSE;
+			gPreflightReopenAfterTest = FALSE;
+		}
+		return;
+	}
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"preflight.deferred_start");
+#endif
+
+	gRecordingStarted = TRUE;
+	if (gPreflightMode == HOT_RECORD_MONITOR)
+	{
+		CaptureMonitorHandle(gPreflightMonitor);
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW)
+	{
+		CaptureWindowHandle(gPreflightTargetWindow);
+	}
+	else
+	{
+		CaptureRegionTarget(gPreflightMonitor, &gPreflightRegion);
+	}
+	gRecordingStarted = FALSE;
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	{
+		WCHAR Trace[96];
+		StrFormat(Trace, L"preflight.started recording=%d", gRecording ? 1 : 0);
+		AppendStopTrace(Trace);
+	}
+#endif
+	if (gRecording)
+	{
+		if (Test)
+		{
+			StrCpyNW(gPreflightTestPath, gRecordingPath, _countof(gPreflightTestPath));
+		}
+	}
+	else
+	{
+		if (Test)
+		{
+			Preflight__RestoreTestLimits();
+			gPreflightTestActive = FALSE;
+			gPreflightReopenAfterTest = FALSE;
+		}
+		StrCpyW(gPreflightTestResult, L"Recording did not start. Check the target and audio devices, then try again.");
+		Preflight_Show();
+	}
+}
+
+static void Preflight_TestFinished(void)
+{
+	if (!gPreflightTestActive)
+	{
+		return;
+	}
+
+	Preflight__RestoreTestLimits();
+	gPreflightTestActive = FALSE;
+	BOOL Reopen = gPreflightReopenAfterTest && !gAppClosing;
+	gPreflightReopenAfterTest = FALSE;
+
+	WCHAR Mic[160];
+	WCHAR System[160];
+	if (!gConfig.CaptureMicrophone)
+	{
+		StrCpyW(Mic, L"Microphone: off");
+	}
+	else if (!gRecordingSession.Microphone)
+	{
+		StrCpyW(Mic, L"Microphone: did not start");
+	}
+	else if (gRecordingMicAudioPeak > PREFLIGHT_SIGNAL_LEVEL)
+	{
+		float Db = 20.0f * log10f(gRecordingMicAudioPeak);
+		if (Db < -60.0f) Db = -60.0f;
+		_snwprintf_s(Mic, _countof(Mic), _TRUNCATE, L"Microphone: signal detected (%.0f dBFS)", Db);
+	}
+	else
+	{
+		StrCpyW(Mic, L"Microphone: no signal - check the device or mute");
+	}
+
+	if (!gConfig.CaptureAudio)
+	{
+		StrCpyW(System, L"System audio: off");
+	}
+	else if (!gRecordingSession.SystemAudio)
+	{
+		StrCpyW(System, L"System audio: did not start");
+	}
+	else if (gRecordingSystemAudioPeak > PREFLIGHT_SIGNAL_LEVEL)
+	{
+		float Db = 20.0f * log10f(gRecordingSystemAudioPeak);
+		if (Db < -60.0f) Db = -60.0f;
+		_snwprintf_s(System, _countof(System), _TRUNCATE, L"System audio: signal detected (%.0f dBFS)", Db);
+	}
+	else
+	{
+		StrCpyW(System, L"System audio: no sound was playing");
+	}
+
+	WCHAR FileName[MAX_PATH];
+	FileName[0] = 0;
+	if (gPreflightTestPath[0] != 0)
+	{
+		StrCpyNW(FileName, PathFindFileNameW(gPreflightTestPath), _countof(FileName));
+	}
+	else if (gRecordingPath[0] != 0)
+	{
+		StrCpyNW(FileName, PathFindFileNameW(gRecordingPath), _countof(FileName));
+	}
+
+	if (FileName[0] != 0)
+	{
+		WCHAR Manifest[128];
+		if (gRecordingResult.ManifestPath[0] != 0 && PathFileExistsW(gRecordingResult.ManifestPath))
+		{
+			StrCpyW(Manifest, L"Manifest written beside the test file. ");
+		}
+		else
+		{
+			StrCpyW(Manifest, L"Manifest was not written. ");
+		}
+		_snwprintf_s(gPreflightTestResult, _countof(gPreflightTestResult), _TRUNCATE,
+			L"5-second test saved as %ls.\n%ls. %ls. %lsTest file kept.",
+			FileName, Mic, System, Manifest);
+	}
+	else
+	{
+		_snwprintf_s(gPreflightTestResult, _countof(gPreflightTestResult), _TRUNCATE,
+			L"The 5-second test did not save a file.\n%ls\n%ls", Mic, System);
+	}
+
+	if (Reopen)
+	{
+		Preflight_Show();
+	}
+}
+
+static INT_PTR CALLBACK Preflight__DialogProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
+{
+	switch (Message)
+	{
+	case WM_INITDIALOG:
+	{
+		gPreflightWindow = Window;
+		Preflight__CreateControls(Window);
+
+		HWND Mode = GetDlgItem(Window, ID_PREFLIGHT_MODE);
+		HWND Target = GetDlgItem(Window, ID_PREFLIGHT_TARGET);
+		HWND Region = GetDlgItem(Window, ID_PREFLIGHT_REGION);
+		HWND Mic = GetDlgItem(Window, ID_PREFLIGHT_MIC_ENABLE);
+		HWND Sys = GetDlgItem(Window, ID_PREFLIGHT_SYS_ENABLE);
+
+		// The two labels above the combos are separate controls.
+		SetWindowTextW(GetDlgItem(Window, ID_PREFLIGHT_MODE_LABEL), L"Mode:");
+		SetWindowTextW(GetDlgItem(Window, ID_PREFLIGHT_TARGET_LABEL), L"Target:");
+
+		if (Mode == NULL || Target == NULL || Region == NULL || Mic == NULL || Sys == NULL)
+		{
+			DestroyWindow(Window);
+			return FALSE;
+		}
+
+		SetWindowLongPtrW(Window, DWLP_MSGRESULT, 0);
+		SendMessageW(Window, DM_SETDEFID, ID_PREFLIGHT_START, 0);
+		Preflight__SetModeCombo(Window, gPreflightMode);
+		Preflight__PopulateMicDevices(Window);
+		Preflight__EnumerateTargets();
+		Preflight__SelectDefaultTarget(Window);
+		Preflight__SyncTargetFromSelection(Window);
+		Preflight__OpenAudio(Window);
+		Preflight__RefreshAll(Window);
+
+		SetTimer(Window, CAMSTUDIO_PREFLIGHT_AUDIO_TIMER, CAMSTUDIO_PREFLIGHT_AUDIO_INTERVAL, NULL);
+		SetTimer(Window, CAMSTUDIO_PREFLIGHT_INFO_TIMER, CAMSTUDIO_PREFLIGHT_INFO_INTERVAL, NULL);
+		if (gPreflightMode != HOT_RECORD_REGION)
+		{
+			SetFocus(Mode);
+		}
+		else
+		{
+			SetFocus(Region);
+		}
+		return TRUE;
+	}
+
+	case WM_COMMAND:
+		switch (LOWORD(WParam))
+		{
+		case ID_PREFLIGHT_MODE:
+			if (HIWORD(WParam) == CBN_SELCHANGE)
+			{
+				gPreflightMode = Preflight__ModeFromCombo(Window);
+				Preflight__SelectDefaultTarget(Window);
+				Preflight__SyncTargetFromSelection(Window);
+				Preflight__OpenAudio(Window);
+				Preflight__RefreshAll(Window);
+				return TRUE;
+			}
+			break;
+
+		case ID_PREFLIGHT_TARGET:
+			if (HIWORD(WParam) == CBN_SELCHANGE)
+			{
+				Preflight__SyncTargetFromSelection(Window);
+				Preflight__OpenAudio(Window);
+				Preflight__RefreshAll(Window);
+				return TRUE;
+			}
+			break;
+
+		case ID_PREFLIGHT_MIC_ENABLE:
+			gConfig.CaptureMicrophone = IsDlgButtonChecked(Window, ID_PREFLIGHT_MIC_ENABLE);
+			Preflight__SaveConfig();
+			Preflight__OpenAudio(Window);
+			Preflight__RefreshAll(Window);
+			return TRUE;
+
+		case ID_PREFLIGHT_SYS_ENABLE:
+			gConfig.CaptureAudio = IsDlgButtonChecked(Window, ID_PREFLIGHT_SYS_ENABLE);
+			Preflight__SaveConfig();
+			Preflight__OpenAudio(Window);
+			Preflight__RefreshAll(Window);
+			return TRUE;
+
+		case ID_PREFLIGHT_MIC_DEVICE:
+			if (HIWORD(WParam) == CBN_SELCHANGE)
+			{
+				HWND Combo = GetDlgItem(Window, ID_PREFLIGHT_MIC_DEVICE);
+				LRESULT Index = SendMessageW(Combo, CB_GETCURSEL, 0, 0);
+				LPWSTR Id = Index == CB_ERR ? NULL : (LPWSTR)SendMessageW(Combo, CB_GETITEMDATA, (WPARAM)Index, 0);
+				if (Id == NULL || Id == (LPWSTR)CB_ERR)
+				{
+					gConfig.MicrophoneDeviceId[0] = 0;
+				}
+				else
+				{
+					StrCpyNW(gConfig.MicrophoneDeviceId, Id, _countof(gConfig.MicrophoneDeviceId));
+				}
+				Preflight__SaveConfig();
+				Preflight__OpenAudio(Window);
+				Preflight__RefreshAll(Window);
+				return TRUE;
+			}
+			break;
+
+		case ID_PREFLIGHT_REGION:
+		{
+			Preflight__StopAudio();
+			KillTimer(Window, CAMSTUDIO_PREFLIGHT_AUDIO_TIMER);
+			KillTimer(Window, CAMSTUDIO_PREFLIGHT_INFO_TIMER);
+			ShowWindow(Window, SW_HIDE);
+			gRectSelectForPreflight = TRUE;
+			CaptureRegionInit();
+			if (gRectContext == NULL)
+			{
+				gRectSelectForPreflight = FALSE;
+				Preflight_Show();
+			}
+			return TRUE;
+		}
+
+		case ID_PREFLIGHT_REFRESH:
+			Preflight__RefreshTargets(Window);
+			return TRUE;
+
+		case ID_PREFLIGHT_SETTINGS:
+		{
+			EnableWindow(Window, FALSE);
+			if (Config_ShowDialog(&gConfig))
+			{
+				Preflight__SaveConfig();
+				DisableHotKeys();
+				if (!EnableHotKeys())
+				{
+					ShowHotkeyConflictMessage();
+				}
+			}
+			EnableWindow(Window, TRUE);
+			Preflight__PopulateMicDevices(Window);
+			Preflight__OpenAudio(Window);
+			Preflight__RefreshAll(Window);
+			SetForegroundWindow(Window);
+			return TRUE;
+		}
+
+		case ID_PREFLIGHT_TEST:
+			Preflight__StartCapture(Window, TRUE);
+			return TRUE;
+
+		case ID_PREFLIGHT_START:
+		case IDOK:
+			Preflight__StartCapture(Window, FALSE);
+			return TRUE;
+
+		case ID_PREFLIGHT_CLOSE:
+		case IDCANCEL:
+			DestroyWindow(Window);
+			return TRUE;
+		}
+		break;
+
+	case WM_TIMER:
+		if (WParam == CAMSTUDIO_PREFLIGHT_AUDIO_TIMER)
+		{
+			Preflight__UpdateAudio(Window);
+			return TRUE;
+		}
+		if (WParam == CAMSTUDIO_PREFLIGHT_INFO_TIMER)
+		{
+			Preflight__RefreshTexts(Window);
+			Preflight__Layout(Window);
+			return TRUE;
+		}
+		break;
+
+	case WM_DRAWITEM:
+	{
+		const DRAWITEMSTRUCT* Draw = (const DRAWITEMSTRUCT*)LParam;
+		if (Draw == NULL)
+		{
+			return FALSE;
+		}
+		if (Draw->CtlID == ID_PREFLIGHT_PREVIEW)
+		{
+			Preflight__DrawPreview(Window, Draw);
+			return TRUE;
+		}
+		if (Draw->CtlID == ID_PREFLIGHT_SYS_METER)
+		{
+			Preflight__DrawMeter(Draw, gPreflightSystemLevel);
+			return TRUE;
+		}
+		if (Draw->CtlID == ID_PREFLIGHT_MIC_METER)
+		{
+			Preflight__DrawMeter(Draw, gPreflightMicLevel);
+			return TRUE;
+		}
+		break;
+	}
+
+	case WM_CTLCOLORSTATIC:
+		SetBkMode((HDC)WParam, TRANSPARENT);
+		return (INT_PTR)GetSysColorBrush(COLOR_BTNFACE);
+
+	case WM_CLOSE:
+		DestroyWindow(Window);
+		return TRUE;
+
+	case WM_DESTROY:
+		KillTimer(Window, CAMSTUDIO_PREFLIGHT_AUDIO_TIMER);
+		KillTimer(Window, CAMSTUDIO_PREFLIGHT_INFO_TIMER);
+		Preflight__StopAudio();
+		Preflight__FreePreview();
+		Preflight__FreeMicDevices(Window);
+		if (gPreflightFont != NULL)
+		{
+			DeleteObject(gPreflightFont);
+			gPreflightFont = NULL;
+		}
+		if (gPreflightWindow == Window)
+		{
+			gPreflightWindow = NULL;
+		}
+		return TRUE;
+	}
+
+	return FALSE;
+}
+
+static void Preflight_Show(void)
+{
+	if (gPreflightWindow != NULL && IsWindow(gPreflightWindow))
+	{
+		ShowWindow(gPreflightWindow, SW_SHOWNORMAL);
+		SetForegroundWindow(gPreflightWindow);
+		Preflight__OpenAudio(gPreflightWindow);
+		Preflight__SelectDefaultTarget(gPreflightWindow);
+		Preflight__RefreshAll(gPreflightWindow);
+		SetFocus(GetDlgItem(gPreflightWindow,
+			gPreflightMode == HOT_RECORD_REGION ? ID_PREFLIGHT_REGION : ID_PREFLIGHT_MODE));
+		return;
+	}
+
+	if (gPreflightMode != HOT_RECORD_MONITOR && gPreflightMode != HOT_RECORD_WINDOW &&
+		gPreflightMode != HOT_RECORD_REGION)
+	{
+		gPreflightMode = HOT_RECORD_MONITOR;
+	}
+
+	BYTE __declspec(align(4)) Data[2048];
+	ZeroMemory(Data, sizeof(Data));
+	BYTE* Ptr = Data;
+	DLGTEMPLATE* Dialog = (DLGTEMPLATE*)Ptr;
+	Ptr += sizeof(DLGTEMPLATE);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	*(WCHAR*)Ptr = 0;
+	Ptr += sizeof(WCHAR);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	*(WCHAR*)Ptr = 0;
+	Ptr += sizeof(WCHAR);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	{
+		const WCHAR Title[] = L"Pre-flight check";
+		CopyMemory(Ptr, Title, sizeof(Title));
+		Ptr += sizeof(Title);
+	}
+
+	Ptr = Config__Align(Ptr, sizeof(WORD));
+	*(WORD*)Ptr = 9;
+	Ptr += sizeof(WORD);
+
+	Ptr = Config__Align(Ptr, sizeof(WCHAR));
+	{
+		const WCHAR Font[] = L"Segoe UI";
+		CopyMemory(Ptr, Font, sizeof(Font));
+		Ptr += sizeof(Font);
+	}
+
+	*Dialog = (DLGTEMPLATE)
+	{
+		.style = DS_SETFONT | WS_POPUP | WS_CAPTION | WS_SYSMENU,
+		.dwExtendedStyle = WS_EX_APPWINDOW,
+		.cdit = 0,
+		.cx = 100,
+		.cy = 100,
+	};
+
+	gPreflightWindow = CreateDialogIndirectParamW(GetModuleHandleW(NULL),
+		(LPCDLGTEMPLATEW)Data, NULL, Preflight__DialogProc, 0);
+	if (gPreflightWindow == NULL)
+	{
+		return;
+	}
+
+	ShowWindow(gPreflightWindow, SW_SHOWNORMAL);
+	SetForegroundWindow(gPreflightWindow);
+	SetWindowPos(gPreflightWindow, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+	SetWindowPos(gPreflightWindow, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+	SetFocus(GetDlgItem(gPreflightWindow,
+		gPreflightMode == HOT_RECORD_REGION ? ID_PREFLIGHT_REGION : ID_PREFLIGHT_MODE));
+}
+
+static void Preflight_ShowForHotkey(DWORD Hotkey)
+{
+	gPreflightMode = (int)Hotkey;
+	if (gPreflightMode == HOT_RECORD_MONITOR)
+	{
+		POINT Cursor;
+		GetCursorPos(&Cursor);
+		gPreflightMonitor = MonitorFromPoint(Cursor, MONITOR_DEFAULTTOPRIMARY);
+	}
+	else if (gPreflightMode == HOT_RECORD_WINDOW)
+	{
+		gPreflightTargetWindow = GetForegroundWindow();
+	}
+	else if (gPreflightMode == HOT_RECORD_REGION)
+	{
+		gPreflightRegionSelected = FALSE;
+		POINT Cursor;
+		GetCursorPos(&Cursor);
+		gPreflightMonitor = MonitorFromPoint(Cursor, MONITOR_DEFAULTTOPRIMARY);
+	}
+
+	if (gPreflightWindow != NULL && IsWindow(gPreflightWindow))
+	{
+		Preflight_Close();
+	}
+	Preflight_Show();
+}
+
+static void Preflight_Close(void)
+{
+	if (gPreflightWindow != NULL && IsWindow(gPreflightWindow))
+	{
+		DestroyWindow(gPreflightWindow);
+	}
+	gPreflightWindow = NULL;
+}
+
+static void Preflight__CancelRegionSelect(void)
+{
+	if (!gRectSelectForPreflight)
+	{
+		return;
+	}
+	gRectSelectForPreflight = FALSE;
+	if (gRectContext)
+	{
+		CaptureRegionDone();
+	}
+	Preflight_Show();
+}
+
 static int GetPointResize(int X, int Y)
 {
 	int BorderX = GetSystemMetrics(SM_CXSIZEFRAME);
@@ -4290,6 +6297,12 @@ static void CancelDelayedCapture(void)
 
 static void StartCaptureOrDelay(DWORD Hotkey)
 {
+	if (gConfig.ShowPreflight && !gCliOneShot)
+	{
+		Preflight_ShowForHotkey(Hotkey);
+		return;
+	}
+
 	DWORD Delay = min(5, gConfig.StartDelaySec);
 	if (Delay == 0)
 	{
@@ -4384,6 +6397,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 	else if (Message == WM_DESTROY)
 	{
 		gAppClosing = TRUE;
+		Preflight_Close();
 		CancelDelayedCapture();
 		if (gRecording)
 		{
@@ -4440,6 +6454,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 	{
 		if (gRectContext)
 		{
+			gRectSelectForPreflight = FALSE;
 			CaptureRegionDone();
 			return 0;
 		}
@@ -4452,7 +6467,14 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		{
 			if (WParam == FALSE)
 			{
-				CaptureRegionDone();
+				if (gRectSelectForPreflight)
+				{
+					Preflight__CancelRegionSelect();
+				}
+				else
+				{
+					CaptureRegionDone();
+				}
 				return 0;
 			}
 		}
@@ -4463,14 +6485,42 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		{
 			if (WParam == VK_ESCAPE)
 			{
-				CaptureRegionDone();
+				if (gRectSelectForPreflight)
+				{
+					Preflight__CancelRegionSelect();
+				}
+				else
+				{
+					CaptureRegionDone();
+				}
 				return 0;
 			}
 			else if (WParam == VK_RETURN)
 			{
 				if (gRectSelected)
 				{
-					CaptureRegion();
+					if (gRectSelectForPreflight)
+					{
+						HMONITOR Monitor = gRectMonitor;
+						RECT Rect =
+						{
+							.left = min(gRectSelection[0].x, gRectSelection[1].x),
+							.top = min(gRectSelection[0].y, gRectSelection[1].y),
+							.right = max(gRectSelection[0].x, gRectSelection[1].x),
+							.bottom = max(gRectSelection[0].y, gRectSelection[1].y),
+						};
+						gRectSelectForPreflight = FALSE;
+						CaptureRegionDone();
+						gPreflightMode = HOT_RECORD_REGION;
+						gPreflightMonitor = Monitor;
+						gPreflightRegion = Rect;
+						gPreflightRegionSelected = TRUE;
+						Preflight_Show();
+					}
+					else
+					{
+						CaptureRegion();
+					}
 				}
 				return 0;
 			}
@@ -4750,6 +6800,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 
 			AppendMenuW(Menu, MF_STRING, CMD_CAMSTUDIO, CAMSTUDIO_TITLE);
 			AppendMenuW(Menu, MF_SEPARATOR, 0, NULL);
+			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_PREFLIGHT, L"Pre-flight check...");
 			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_SETTINGS, L"Settings");
 			AppendMenuW(Menu, MF_STRING, CMD_DONATE, L"Donate");
 			AppendMenuW(Menu, MF_STRING, CMD_QUIT, L"Exit");
@@ -4766,6 +6817,13 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			else if (Command == CMD_QUIT)
 			{
 				DestroyWindow(Window);
+			}
+			else if (Command == CMD_PREFLIGHT)
+			{
+				if (!gRecording)
+				{
+					Preflight_Show();
+				}
 			}
 			else if (Command == CMD_SETTINGS)
 			{
@@ -4826,6 +6884,10 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		}
 		else if (!gRecordingStarted)
 		{
+			if (gPreflightWindow != NULL && IsWindow(gPreflightWindow))
+			{
+				Preflight_Close();
+			}
 			if (gPendingCaptureHotkey)
 			{
 				CancelDelayedCapture();
@@ -4848,6 +6910,11 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		{
 			return 0;
 		}
+		return 0;
+	}
+	else if (Message == WM_CAMSTUDIO_PREFLIGHT_START)
+	{
+		Preflight__StartPosted(WParam != 0);
 		return 0;
 	}
 	else if (Message == WM_CAMSTUDIO_STOP_CAPTURE)
@@ -6160,6 +8227,30 @@ void WinMainCRTStartup()
 		}
 		Assert(Result > 0);
 
+		// Enter starts the pre-flight recording from the target/device combos.
+		// A dropped-down combo keeps Enter for selecting its item.
+		if (gPreflightWindow != NULL && IsWindow(gPreflightWindow) &&
+			Message.message == WM_KEYDOWN && Message.wParam == VK_RETURN &&
+			(Message.hwnd == gPreflightWindow || IsChild(gPreflightWindow, Message.hwnd)))
+		{
+			HWND Focus = GetFocus();
+			WCHAR FocusClass[64] = { 0 };
+			BOOL LetDialogHandle = FALSE;
+			if (Focus != NULL && GetClassNameW(Focus, FocusClass, _countof(FocusClass)) > 0 &&
+				lstrcmpiW(FocusClass, L"ComboBox") == 0)
+			{
+				LetDialogHandle = SendMessageW(Focus, CB_GETDROPPEDSTATE, 0, 0) != 0;
+			}
+			if (!LetDialogHandle && Focus != gPreflightWindow)
+			{
+				SendMessageW(gPreflightWindow, WM_COMMAND, MAKEWPARAM(ID_PREFLIGHT_START, 0), 0);
+				continue;
+			}
+		}
+		if (gPreflightWindow != NULL && IsDialogMessageW(gPreflightWindow, &Message))
+		{
+			continue;
+		}
 		if (gSummaryWindow != NULL && IsDialogMessageW(gSummaryWindow, &Message))
 		{
 			continue;
