@@ -3010,6 +3010,7 @@ static void StopRecordingForDiskGuard(BOOL FolderUnavailable)
 	else
 	{
 		ShowNotification(Text, FolderUnavailable ? L"Output folder unavailable" : L"Low disk space", NIIF_WARNING);
+		UpdateRecordingTrayTitle();
 	}
 	// A guard stop is not a normal user stop: scripts get exit code 3. The
 	// interactive app is unaffected (NoteRecordingProblem only sets CLI state).
@@ -3062,6 +3063,7 @@ static void CheckDiskGuard(void)
 			else
 			{
 				ShowNotification(Text, L"Disk space check failed", NIIF_WARNING);
+				UpdateRecordingTrayTitle();
 			}
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 			{

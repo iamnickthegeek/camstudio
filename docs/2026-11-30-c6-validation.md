@@ -4,11 +4,12 @@
 **Branch:** `feat/3.4-c6-disk-guard`, stacked on `feat/3.4-c3-c4`
 **Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings.
 **Version:** unchanged at 3.3.0 (no release was cut)
-**Binary SHA-256:** `E2BBD1D4D4D3D2D17C4C60C969075855BB92BEC172F96DAEA79CACD129017557`
+**Binary SHA-256:** `03C028FE80F35BC15E61B7B07BDC97F1CE50D1413DEF4CCCF1EDED092DCA7745`
 (154,112 bytes), also in
 `C:\DEV\B6TEST\evidence\roadmap-c6-disk-guard-2026-11-30\build\binary-sha256.txt`.
 GitHub Actions x64 and arm64 builds pass for the code commit (run
-46429825926).
+46429825926, before the final title-restore polish; a fresh run is recorded
+after the final push).
 
 This is the validation record for C6. Raw evidence, including the test-only
 hook source, traces, screenshots, recordings, ffprobe output and `certutil`
@@ -152,8 +153,8 @@ MP4 finalized, decoded clean and its manifest hash
 `cbc1bce8...ca11` matched `certutil`.
 
 The final rebuilt binary was smoke-tested again: a normal 3-second run exited 0,
-and a guard stop at 7628 MB exited 3 with a 7,519,319-byte MP4, a clean decode
-and manifest hash `387e3ad4...568e` matching `certutil`.
+and a guard stop at 7630 MB exited 3 with a 411,767-byte MP4, a clean decode
+and manifest hash `d7ceeb97...980e` matching `certutil`.
 
 ### True disk-full, guard off
 
