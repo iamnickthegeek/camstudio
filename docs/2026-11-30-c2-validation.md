@@ -3,11 +3,11 @@
 **Status:** passed on the reference machine, 30 November 2026
 **Branch:** `feat/3.4-c2-hud`, stacked on `feat/3.4-c1-preflight`
 **Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings
-GitHub Actions x64 and arm64 builds pass for this branch (run 46503835924,
-head `43eb307`, a docs-only successor of the source commit `1308bfd`).
+GitHub Actions x64 and arm64 builds pass for this branch (run 46504473234,
+head `87826ac`).
 **Version:** unchanged at 3.3.0 (no release was cut)
-**Binary SHA-256:** `96984E29237F0125AAC95B34AF7C652331802C922B6C47CB11D6C8F96A08330D`
-(189,952 bytes, label `v3.3.0-13-g1308bfd`), also in
+**Binary SHA-256:** `BC55993C837BE518529B7C40A78FBE504A2E557B851D9F86E9FD9D574412DF4D`
+(189,952 bytes, label `v3.3.0-16-g87826ac`), also in
 `build/binary-sha256.txt` in the evidence folder.
 
 The raw evidence, including the recordings used for frame extraction, the
