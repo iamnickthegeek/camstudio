@@ -4,7 +4,9 @@
 **Branch:** `feat/3.4-c2-hud`, stacked on `feat/3.4-c1-preflight`
 **Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings
 **Version:** unchanged at 3.3.0 (no release was cut)
-**Binary SHA-256:** see `build/binary-sha256.txt` in the evidence folder
+**Binary SHA-256:** `96984E29237F0125AAC95B34AF7C652331802C922B6C47CB11D6C8F96A08330D`
+(189,952 bytes, label `v3.3.0-13-g1308bfd`), also in
+`build/binary-sha256.txt` in the evidence folder.
 
 The raw evidence, including the recordings used for frame extraction, the
 manifests, the window enumerations, the performance runs, the test harness and
