@@ -22,6 +22,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - AAC and FLAC audio encoding
 - Configurable output folder and optional "open when finished" behavior
 - Pre-flight check panel with a target preview (monitor, window or region), live microphone and system-audio meters, free disk space, an approximate recording time, the encoder settings and a kept 5-second test ([details](docs/2026-11-30-c1-validation.md))
+- Recording HUD while a recording is running: `STARTING`/`REC`/`PAUSED`, elapsed time with pauses excluded, microphone and system levels, free space and pause/resume/stop, excluded from the output with display affinity and click-through outside its controls ([details](docs/2026-11-30-c2-validation.md))
 - Post-recording summary with duration, resolution, frame rate, audio, drops and size, plus Open, Show in folder, Copy path and Delete
 - JSON manifest beside every finished recording with SHA-256, UTC timestamps, the settings actually used and drop counters ([schema](docs/recording-manifest.md))
 - Disk guard with a start-time refusal, an in-recording low-space warning and a clean stop before the drive fills ([details](docs/2026-11-30-c6-validation.md))
@@ -90,6 +91,9 @@ Notes:
 - H.264 is the default and most compatible codec.
 - H.265/HEVC and AV1 depend on driver and hardware support.
 - Some HEVC workflows may require Microsoft HEVC Video Extensions.
+- The recording HUD uses `WDA_EXCLUDEFROMCAPTURE`. It appears only on Windows
+  10 version 2004 or later; older supported builds record without the HUD
+  rather than putting a block in the recording.
 
 ## Building From Source
 

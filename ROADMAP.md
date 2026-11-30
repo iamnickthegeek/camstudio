@@ -130,6 +130,19 @@ Risk is delivery risk, not user risk.
 - Pause, resume and stop work from the HUD. The HUD is click-through outside
   its controls.
 - Causes no more than a 1% frame-rate loss at 1080p60 on the reference machine.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c2-validation.md` for the test table, screenshots and
+  performance runs. The HUD appeared 69-110 ms after the hotkey, was absent at
+  idle and after stop, and both windows reported display affinity `0x11`.
+  Monitor, window and region recordings had no HUD in extracted frames while a
+  test build without exclusion showed it. Pause/resume/stop worked from the
+  card and clicks outside the controls passed through. Free space matched the
+  output folder and C6 still warned and stopped. Three paired 1080p60 runs
+  changed the frame count by at most -0.40% with 0 dropped frames. 100/150/200%
+  and the host's 225% had no clipped text, high contrast and CLI exit codes
+  0/1/2/3 passed, and there were no new network calls. If the OS cannot exclude
+  the HUD it is suppressed, so the HUD requires Windows 10 2004 or later. The
+  rest of 3.4 remains open.
 
 **C3 - Post-recording summary**
 
@@ -644,3 +657,7 @@ telemetry, and the portable single exe stays.
 - 30 November 2026: C6 (disk guard and low-space warnings) passed its acceptance
   criteria on the reference machine, including a true disk-full test on a
   disposable USB volume; the rest of 3.4 remains open.
+- 30 November 2026: C2 (recording HUD) passed its acceptance criteria on the
+  reference machine, including display-affinity exclusion from monitor, window
+  and region captures, click-through, 69-110 ms appearance and three paired
+  1080p60 performance runs; the rest of 3.4 remains open.
