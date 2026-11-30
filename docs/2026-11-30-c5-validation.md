@@ -7,6 +7,8 @@
 **Build label:** `v3.3.0-18-g2c80b68`
 **Binary SHA-256:** `CAB3A3A9975E6FB6FD55B840C2420B47080F8612C220415CC07AA1F53B1712F6`
 (221,696 bytes; also in `build\binary-sha256.txt` in the evidence folder)
+GitHub Actions x64 and arm64 builds pass for this branch (run 46537843624,
+head `42b814e`).
 
 The raw evidence, including the report folders, file listings, scans, the UI
 automation scripts, the test-only hook source, logs and screenshots, is on the
@@ -134,6 +136,7 @@ completion window say so.
 | CLI bad argument exit 1 | pass; no report UI or folder |
 | CLI start refusal exit 2 | pass; no report UI or folder |
 | CLI guard stop exit 3 | not rerun in C5; C6 covers the same CLI path and C5 does not change it |
+| GitHub Actions x64 + arm64 | pass, run 46537843624, head `42b814e` |
 | No network calls | pass; 0 TCP and 0 UDP endpoints during a report build |
 | DPI 225% (host) | pass; completion window 1498x536 at 1171,778, centred, no clipped text |
 | DPI 100% (DPI-unaware compatibility run) | pass; completion window 1485x509, no clipped text |
