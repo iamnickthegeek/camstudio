@@ -7,7 +7,7 @@ Changelog
  * hash the final `.mp4` with the Windows BCrypt SHA-256 API in streaming chunks, never the `.tmp`; verify with `certutil -hashfile <file> SHA256`
  * a manifest write failure leaves the recording saved, warns quietly (tray balloon, or stderr for CLI) and keeps CLI exit code 0; the summary says the manifest was not written
  * recovered `.tmp.mp4` files get a manifest with `result: "recovered"` and null session values; path, size and hash are filled in
- * document the schema in `docs/recording-manifest.md`
+ * document the schema in `docs/recording-manifest.md` and the validation record with screenshots in `docs/2026-11-30-c3-c4-validation.md`
  * tests: 5-minute 1080p60 mic+system, 8-second video-only, CLI one-shot, manifest write failure, recovery after a kill, CLI exit codes 0/1/2 and no new network calls
 
 ##### 2026.11.27 (3.3.0)
