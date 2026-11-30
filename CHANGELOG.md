@@ -22,6 +22,14 @@ Changelog
  * at the guard, stop through the normal stop path so the file finalizes, the C3 summary and C4 manifest still appear, and CLI exits 3; a real test stopped at 504 MB free and still finalized
  * query the actual output folder on a 2-second timer, never per frame; a failed query warns once and either continues (folder still present) or stops cleanly (folder gone)
  * validate start refusal, warning, warning clear, guard stop, default thresholds, finalize headroom, true disk-full, recovery, CLI exit codes 0/1/2/3, 1080p60 regression and no new network calls; see `docs/2026-11-30-c6-validation.md`
+ * add the C2 recording HUD: it appears in a `STARTING` state within 1 s of the capture hotkey, switches to `REC` when the encoder runs, shows `PAUSED` with a frozen clock, and is destroyed on stop, failed start, guard stop and app close
+ * place the HUD on the recorded monitor (the selected monitor, the window's monitor or the region's monitor), never the tray window; the card is bottom-right in the work area and re-lays out at the current monitor DPI
+ * exclude both HUD windows with `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` before they become visible, never a crop or colour key; if the OS cannot exclude them the HUD is suppressed instead of appearing in the recording, so the HUD requires Windows 10 2004 or later
+ * add a two-window card: the layered card is click-through outside the controls, while the no-activate button strip keeps Pause/Resume and Stop working without taking focus; Stop uses the existing stop message and pause uses `TogglePauseRecording`
+ * show active recording time with pauses excluded, microphone and system meters from the C1 non-consuming peak snapshots, and free space from the C6 two-second check; the HUD also keeps the running peak maximum so the C1 5-second test still detects audio
+ * show `Off` for a disabled source, a flat bar for a silent one, `unknown` for a failed disk query and a warning colour at the C6 threshold without duplicating C6's warning or stop logic
+ * add `ShowRecordingHUD=1` (default on) to the existing Output Settings group, with load, save and clamp; the HUD uses system colours and high contrast, measures its text and sizes itself at 100-200% and the host's 225%
+ * validate 69-110 ms HUD appearance, no idle or post-stop HUD, display affinity `0x11`, HUD absence from monitor/window/region frames with a positive control, pause/resume/stop, click-through, audio meters, disk values, C6 warning and guard stop, C1 panel and 5-second test, C3 summary, C4 manifest, recovery, CLI exit codes 0/1/2/3, no new network calls, and a 0.40% worst-case frame-count change with 0 drops at 1080p60; see `docs/2026-11-30-c2-validation.md`
 
 ##### 2026.11.27 (3.3.0)
  * version 3.3.0: smoother capture under load, steadier audio sync, and safer defaults

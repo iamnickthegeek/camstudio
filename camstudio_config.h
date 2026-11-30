@@ -62,6 +62,7 @@ typedef struct
 	DWORD StartDelaySec;
 	BOOL ShowStartCountdownOverlay;
 	BOOL ShowPreflight;
+	BOOL ShowRecordingHUD;
 	DWORD LastPreset;
 	// audio
 	BOOL CaptureAudio;
@@ -136,6 +137,7 @@ static void Config_ShowDonateDialog(HWND Parent);
 #define ID_START_DELAY_SEC         70
 #define ID_START_DELAY_OVERLAY     80
 #define ID_SHOW_PREFLIGHT           90
+#define ID_SHOW_RECORDING_HUD       91
 
 #define ID_OUTPUT_FOLDER           100
 #define ID_OPEN_FOLDER             110
@@ -1214,6 +1216,7 @@ static void Config__SetDialogValues(HWND Window, Config* C)
 	SetDlgItemInt(Window, ID_START_DELAY_SEC, min(5, C->StartDelaySec), FALSE);
 	CheckDlgButton(Window, ID_START_DELAY_OVERLAY, C->ShowStartCountdownOverlay);
 	CheckDlgButton(Window, ID_SHOW_PREFLIGHT, C->ShowPreflight);
+	CheckDlgButton(Window, ID_SHOW_RECORDING_HUD, C->ShowRecordingHUD);
 
 	// output
 	SetDlgItemTextW(Window, ID_OUTPUT_FOLDER, C->OutputFolder);
@@ -1609,6 +1612,7 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			C->StartDelaySec = min(5, GetDlgItemInt(Window, ID_START_DELAY_SEC, NULL, FALSE));
 			C->ShowStartCountdownOverlay = IsDlgButtonChecked(Window, ID_START_DELAY_OVERLAY);
 			C->ShowPreflight = IsDlgButtonChecked(Window, ID_SHOW_PREFLIGHT);
+			C->ShowRecordingHUD = IsDlgButtonChecked(Window, ID_SHOW_RECORDING_HUD);
 
 			// output
 			GetDlgItemTextW(Window, ID_OUTPUT_FOLDER, C->OutputFolder, _countof(C->OutputFolder));
@@ -2249,6 +2253,7 @@ void Config_Defaults(Config* C)
 		.StartDelaySec = 0,
 		.ShowStartCountdownOverlay = TRUE,
 		.ShowPreflight = FALSE,
+		.ShowRecordingHUD = TRUE,
 		.LastPreset = CONFIG_PRESET_BALANCED,
 		// audio
 		.CaptureAudio = TRUE,
@@ -2447,6 +2452,7 @@ void Config_Load(Config* C, LPCWSTR FileName)
 	Config__GetInt(FileName, L"StartDelaySec", &C->StartDelaySec, NULL);
 	Config__GetBool(FileName, L"ShowStartCountdownOverlay", &C->ShowStartCountdownOverlay);
 	Config__GetBool(FileName, L"ShowPreflight", &C->ShowPreflight);
+	Config__GetBool(FileName, L"ShowRecordingHUD", &C->ShowRecordingHUD);
 	Config__GetInt(FileName, L"LastPreset", &C->LastPreset, (DWORD[]){ CONFIG_PRESET_PERFORMANCE, CONFIG_PRESET_BALANCED, CONFIG_PRESET_QUALITY, 0 });
 	// audio
 	Config__GetBool(FileName, L"CaptureAudio", &C->CaptureAudio);
@@ -2528,6 +2534,7 @@ void Config_Save(Config* C, LPCWSTR FileName)
 	Config__WriteInt(FileName, L"StartDelaySec", C->StartDelaySec);
 	WritePrivateProfileStringW(INI_SECTION, L"ShowStartCountdownOverlay", C->ShowStartCountdownOverlay ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"ShowPreflight", C->ShowPreflight ? L"1" : L"0", FileName);
+	WritePrivateProfileStringW(INI_SECTION, L"ShowRecordingHUD", C->ShowRecordingHUD ? L"1" : L"0", FileName);
 	Config__WriteInt(FileName, L"LastPreset", C->LastPreset);
 	// audio
 	WritePrivateProfileStringW(INI_SECTION, L"CaptureAudio", C->CaptureAudio ? L"1" : L"0", FileName);
@@ -2587,6 +2594,7 @@ BOOL Config_ShowDialog(Config* C)
 					{ "O&pen When Finished",         ID_OPEN_FOLDER,    ITEM_CHECKBOX                   },
 					{ "Fragmented MP&4 (H264 only)", ID_FRAGMENTED_MP4, ITEM_CHECKBOX                   },
 					{ "Show Pre-&flight Before Recording", ID_SHOW_PREFLIGHT, ITEM_CHECKBOX            },
+					{ "Show Recording &HUD",         ID_SHOW_RECORDING_HUD, ITEM_CHECKBOX              },
 					{ "Limit &Length (seconds)",     ID_LIMIT_LENGTH,   ITEM_CHECKBOX | ITEM_NUMBER, 80 },
 					{ "Limit &Size (MB)",            ID_LIMIT_SIZE,     ITEM_CHECKBOX | ITEM_NUMBER, 80 },
 					{ NULL },

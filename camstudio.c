@@ -114,6 +114,20 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define ID_PREFLIGHT_TARGET_LABEL 2120
 #define ID_PREFLIGHT_CLOSE      2121
 
+// C2 recording HUD. The timers belong to the HUD window, so their ids are
+// independent of the tray window timers above. Nothing here runs in the
+// capture or encode path.
+#define CAMSTUDIO_HUD_AUDIO_TIMER        1
+#define CAMSTUDIO_HUD_AUDIO_INTERVAL     100 // msec
+#define CAMSTUDIO_HUD_CLOCK_TIMER        2
+#define CAMSTUDIO_HUD_CLOCK_INTERVAL     250 // msec
+#define CAMSTUDIO_HUD_DISK_TIMER         3
+#define CAMSTUDIO_HUD_DISK_INTERVAL      2000 // msec
+#define CAMSTUDIO_HUD_CLASS              L"camstudio_hud_window_class"
+
+#define ID_HUD_PAUSE                    2200
+#define ID_HUD_STOP                     2201
+
 #define PREFLIGHT_MAX_MONITORS 16
 #define PREFLIGHT_MAX_WINDOWS  128
 #define PREFLIGHT_SILENCE_MS   2000
@@ -206,6 +220,11 @@ static WCHAR gDiskGuardFolder[MAX_PATH];
 static BOOL gDiskGuardWarned;
 static BOOL gDiskGuardStopPosted;
 static BOOL gDiskGuardQueryWarned;
+// Last free-space value from the C6 check. The C2 HUD reads this snapshot
+// instead of running a second disk query.
+static UINT64 gDiskFreeSnapshotBytes;
+static BOOL gDiskFreeSnapshotValid;
+static BOOL gDiskFreeSnapshotWarn;
 static BYTE* gAudioMixBuffer;
 static UINT32 gAudioMixBufferSize;
 static UINT64 gAudioOutputTime;
@@ -308,6 +327,41 @@ static HWND gSummaryWindow;
 static WCHAR gSummaryText[2048];
 static WCHAR gSummaryPath[MAX_PATH];
 static WCHAR gSummaryManifestPath[MAX_PATH];
+
+// C2 recording HUD. The monitor is the one clear source of truth for the
+// recording's monitor, set by the monitor, window and region entry points.
+// The HUD is created hidden, excluded from capture and then shown.
+static HMONITOR gRecordingMonitor;
+static HWND gHudWindow;
+static HWND gHudControlsWindow;
+static HWND gHudPauseButton;
+static HWND gHudStopButton;
+static HFONT gHudFont;
+static HFONT gHudFontBold;
+static HDC gHudMemDc;
+static HBITMAP gHudMemBitmap;
+static HGDIOBJ gHudMemOldBitmap;
+static int gHudMemWidth;
+static int gHudMemHeight;
+static RECT gHudStatusRect;
+static RECT gHudTimeRect;
+static RECT gHudMicLabelRect;
+static RECT gHudMicMeterRect;
+static RECT gHudSystemLabelRect;
+static RECT gHudSystemMeterRect;
+static RECT gHudDiskRect;
+static WCHAR gHudTimeText[32] = L"00:00:00";
+static WCHAR gHudDiskText[96] = L"Free: unknown";
+static float gHudMicLevel;
+static float gHudSystemLevel;
+static int gHudMicPercent;
+static int gHudSystemPercent;
+static BOOL gHudMicOff;
+static BOOL gHudSystemOff;
+static BOOL gHudDiskWarn;
+static BOOL gHudPaused;
+static BOOL gHudStopPending;
+static BOOL gHudClassRegistered;
 
 // C1 pre-flight panel state. Targets are enumerated afresh when the panel opens
 // and when Refresh is pressed; the selected target is stored here so Start uses
@@ -3046,12 +3100,24 @@ static void StopDiskGuard(void)
 	gDiskGuardWarned = FALSE;
 	gDiskGuardStopPosted = FALSE;
 	gDiskGuardQueryWarned = FALSE;
+	gDiskFreeSnapshotBytes = 0;
+	gDiskFreeSnapshotValid = FALSE;
+	gDiskFreeSnapshotWarn = FALSE;
 }
 
 static void StartDiskGuard(LPCWSTR Folder)
 {
 	StopDiskGuard();
-	if (!DiskGuardEnabled() || Folder == NULL || Folder[0] == 0)
+	if (Folder == NULL || Folder[0] == 0)
+	{
+		return;
+	}
+
+	// The free-space query has two consumers: the C6 guard and the C2 HUD.
+	// Start the one slow timer when either needs it, so the HUD never adds a
+	// second disk query.
+	BOOL WantHud = gConfig.ShowRecordingHUD && !gCliOneShot && !gAppClosing;
+	if (!DiskGuardEnabled() && !WantHud)
 	{
 		return;
 	}
@@ -3139,6 +3205,14 @@ static void CheckDiskGuard(void)
 	DWORD Error = ERROR_SUCCESS;
 	if (!QueryDiskFreeBytes(gDiskGuardFolder, &FreeBytes, &Error))
 	{
+		gDiskFreeSnapshotValid = FALSE;
+		gDiskFreeSnapshotWarn = FALSE;
+		if (!DiskGuardEnabled())
+		{
+			// The HUD only reports the value; with the guard off there is no
+			// warning or stop behaviour to run.
+			return;
+		}
 		// Report the failure once per failure period instead of retrying
 		// silently. A folder that has disappeared cannot receive the rest of
 		// the recording, so stop cleanly; a transient unreadable query keeps
@@ -3186,6 +3260,14 @@ static void CheckDiskGuard(void)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 		AppendStopTrace(L"disk.query_recovered");
 #endif
+	}
+
+	gDiskFreeSnapshotBytes = FreeBytes;
+	gDiskFreeSnapshotValid = TRUE;
+	gDiskFreeSnapshotWarn = DiskGuardEnabled() && FreeBytes <= DiskWarningBytes();
+	if (!DiskGuardEnabled())
+	{
+		return;
 	}
 
 	UINT64 GuardBytes = DiskGuardBytes();
@@ -3242,14 +3324,781 @@ static void CheckDiskGuard(void)
 	}
 }
 
+// --- C2 recording HUD ---------------------------------------------------------
+//
+// Two top-level windows, both excluded from capture:
+//   * the card is layered + WS_EX_TRANSPARENT, so every click outside the
+//     controls goes to the window underneath;
+//   * the control strip holds the real buttons and is the only part that takes
+//     a click. It never activates, so the recorded application keeps focus.
+// The HUD owns its timers; nothing here runs in the capture or encode path.
+
+#ifndef WDA_EXCLUDEFROMCAPTURE
+#define WDA_EXCLUDEFROMCAPTURE 0x00000011
+#endif
+
+static int Hud__Scale(HWND Window, int Value)
+{
+	return MulDiv(Value, (int)Recording__GetWindowDpi(Window), 96);
+}
+
+static BOOL Hud__HighContrast(void)
+{
+	HIGHCONTRASTW Info = { .cbSize = sizeof(Info) };
+	return SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(Info), &Info, 0) &&
+		(Info.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
+static void Hud__DeleteFonts(void)
+{
+	if (gHudFont)
+	{
+		DeleteObject(gHudFont);
+		gHudFont = NULL;
+	}
+	if (gHudFontBold)
+	{
+		DeleteObject(gHudFontBold);
+		gHudFontBold = NULL;
+	}
+}
+
+static void Hud__CreateFonts(HWND Window)
+{
+	Hud__DeleteFonts();
+	int Dpi = (int)Recording__GetWindowDpi(Window);
+	gHudFont = CreateFontW(-MulDiv(11, Dpi, 96), 0, 0, 0, FW_NORMAL,
+		FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+	gHudFontBold = CreateFontW(-MulDiv(13, Dpi, 96), 0, 0, 0, FW_BOLD,
+		FALSE, FALSE, FALSE, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+		CLEARTYPE_QUALITY, DEFAULT_PITCH, CAMSTUDIO_UI_FONT);
+}
+
+static int Hud__TextWidth(HDC Dc, HFONT Font, LPCWSTR Text)
+{
+	if (Dc == NULL || Font == NULL || Text == NULL)
+	{
+		return 0;
+	}
+	HGDIOBJ OldFont = SelectObject(Dc, Font);
+	SIZE Size = { 0 };
+	GetTextExtentPoint32W(Dc, Text, lstrlenW(Text), &Size);
+	SelectObject(Dc, OldFont);
+	return Size.cx;
+}
+
+static int Hud__TextHeight(HDC Dc, HFONT Font)
+{
+	if (Dc == NULL || Font == NULL)
+	{
+		return 0;
+	}
+	HGDIOBJ OldFont = SelectObject(Dc, Font);
+	TEXTMETRICW Metrics = { 0 };
+	GetTextMetricsW(Dc, &Metrics);
+	SelectObject(Dc, OldFont);
+	return Metrics.tmHeight;
+}
+
+// Every position is measured from the small and bold fonts at the HUD window's
+// monitor DPI. The card never relies on dialog units, so 100-200% text fits.
+static void Hud__Layout(HWND Window)
+{
+	if (gHudFont == NULL || gHudFontBold == NULL || gHudControlsWindow == NULL)
+	{
+		return;
+	}
+
+	HDC Dc = GetDC(Window);
+	if (Dc == NULL)
+	{
+		return;
+	}
+
+	int Pad = Hud__Scale(Window, 12);
+	int Gap = Hud__Scale(Window, 8);
+	int MeterWidth = Hud__Scale(Window, 150);
+	int MeterHeight = Hud__Scale(Window, 8);
+	int ButtonHeight = Hud__Scale(Window, 28);
+	int ButtonPad = Hud__Scale(Window, 14);
+	int BadgePadX = Hud__Scale(Window, 10);
+	int BadgePadY = Hud__Scale(Window, 4);
+	int SmallHeight = Hud__TextHeight(Dc, gHudFont);
+	int BoldHeight = Hud__TextHeight(Dc, gHudFontBold);
+	if (SmallHeight <= 0)
+	{
+		SmallHeight = Hud__Scale(Window, 14);
+	}
+	if (BoldHeight <= 0)
+	{
+		BoldHeight = Hud__Scale(Window, 18);
+	}
+
+	int BadgeWidth = max(Hud__TextWidth(Dc, gHudFontBold, L"PAUSED"),
+		Hud__TextWidth(Dc, gHudFontBold, L"STARTING")) + 2 * BadgePadX;
+	int TimeWidth = Hud__TextWidth(Dc, gHudFontBold, L"000:00:00");
+	int LabelWidth = max(Hud__TextWidth(Dc, gHudFont, L"System off"),
+		Hud__TextWidth(Dc, gHudFont, L"Mic off"));
+	int DiskWidth = max(
+		Hud__TextWidth(Dc, gHudFont, L"Free: unknown"),
+		max(Hud__TextWidth(Dc, gHudFont, L"Free: 9999.9 GB (low)"),
+			Hud__TextWidth(Dc, gHudFont, L"Free: 1023.9 TB (low)")));
+	int PauseWidth = max(
+		Hud__TextWidth(Dc, gHudFont, L"Pause recording"),
+		Hud__TextWidth(Dc, gHudFont, L"Resume recording")) + 2 * ButtonPad;
+	int StopWidth = Hud__TextWidth(Dc, gHudFont, L"Stop recording") + 2 * ButtonPad;
+	ReleaseDC(Window, Dc);
+
+	int BadgeHeight = BoldHeight + 2 * BadgePadY;
+	int StatusRowHeight = max(BadgeHeight, BoldHeight);
+	int MeterRowHeight = max(SmallHeight, MeterHeight);
+	int ButtonsWidth = PauseWidth + Gap + StopWidth;
+	int StatusRowWidth = BadgeWidth + Gap + TimeWidth;
+	int MeterRowWidth = LabelWidth + Gap + MeterWidth;
+	int ContentWidth = max(max(StatusRowWidth, MeterRowWidth), max(DiskWidth, ButtonsWidth));
+	int Width = ContentWidth + 2 * Pad;
+	int Height = Pad + StatusRowHeight + Gap + MeterRowHeight + Gap + MeterRowHeight +
+		Gap + SmallHeight + Gap + ButtonHeight + Pad;
+
+	int X = Pad;
+	int Y = Pad;
+	gHudStatusRect = (RECT){ X, Y, X + BadgeWidth, Y + StatusRowHeight };
+	gHudTimeRect = (RECT){ X + BadgeWidth + Gap, Y, X + ContentWidth, Y + StatusRowHeight };
+	Y += StatusRowHeight + Gap;
+	gHudMicLabelRect = (RECT){ X, Y, X + LabelWidth, Y + MeterRowHeight };
+	gHudMicMeterRect = (RECT){ X + LabelWidth + Gap,
+		Y + (MeterRowHeight - MeterHeight) / 2,
+		X + LabelWidth + Gap + MeterWidth,
+		Y + (MeterRowHeight - MeterHeight) / 2 + MeterHeight };
+	Y += MeterRowHeight + Gap;
+	gHudSystemLabelRect = (RECT){ X, Y, X + LabelWidth, Y + MeterRowHeight };
+	gHudSystemMeterRect = (RECT){ X + LabelWidth + Gap,
+		Y + (MeterRowHeight - MeterHeight) / 2,
+		X + LabelWidth + Gap + MeterWidth,
+		Y + (MeterRowHeight - MeterHeight) / 2 + MeterHeight };
+	Y += MeterRowHeight + Gap;
+	gHudDiskRect = (RECT){ X, Y, X + ContentWidth, Y + SmallHeight };
+	Y += SmallHeight + Gap;
+
+	MONITORINFO Info = { .cbSize = sizeof(Info) };
+	HMONITOR Monitor = gRecordingMonitor;
+	if (Monitor == NULL || !GetMonitorInfoW(Monitor, &Info))
+	{
+		Monitor = MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST);
+		if (Monitor == NULL || !GetMonitorInfoW(Monitor, &Info))
+		{
+			return;
+		}
+	}
+
+	int Margin = Hud__Scale(Window, 16);
+	int WindowX = Info.rcWork.right - Width - Margin;
+	int WindowY = Info.rcWork.bottom - Height - Margin;
+	if (WindowX < Info.rcWork.left)
+	{
+		WindowX = Info.rcWork.left;
+	}
+	if (WindowY < Info.rcWork.top)
+	{
+		WindowY = Info.rcWork.top;
+	}
+
+	SetWindowPos(Window, HWND_TOPMOST, WindowX, WindowY, Width, Height, SWP_NOACTIVATE);
+	SetWindowPos(gHudControlsWindow, HWND_TOPMOST,
+		WindowX + X, WindowY + Y, ButtonsWidth, ButtonHeight, SWP_NOACTIVATE);
+	SetWindowPos(gHudPauseButton, NULL, 0, 0, PauseWidth, ButtonHeight,
+		SWP_NOZORDER | SWP_NOACTIVATE);
+	SetWindowPos(gHudStopButton, NULL, PauseWidth + Gap, 0, StopWidth, ButtonHeight,
+		SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void Hud__FillMeter(HDC Dc, const RECT* Rect, float Level, BOOL Off)
+{
+	FillRect(Dc, Rect, GetSysColorBrush(COLOR_WINDOW));
+	if (!Off && Level > 0.0f)
+	{
+		int InnerWidth = max(0, Rect->right - Rect->left - 2);
+		int FillWidth = (int)(Level * (float)InnerWidth + 0.5f);
+		if (FillWidth > 0)
+		{
+			RECT Fill = { Rect->left + 1, Rect->top + 1,
+				Rect->left + 1 + FillWidth, Rect->bottom - 1 };
+			FillRect(Dc, &Fill, GetSysColorBrush(COLOR_HIGHLIGHT));
+		}
+	}
+	FrameRect(Dc, Rect, GetSysColorBrush(COLOR_WINDOWFRAME));
+}
+
+static void Hud__DrawCard(HWND Window)
+{
+	PAINTSTRUCT Paint;
+	HDC WindowDc = BeginPaint(Window, &Paint);
+	RECT Client = { 0 };
+	GetClientRect(Window, &Client);
+	int Width = Client.right;
+	int Height = Client.bottom;
+	if (Width <= 0 || Height <= 0)
+	{
+		EndPaint(Window, &Paint);
+		return;
+	}
+
+	if (gHudMemDc == NULL)
+	{
+		gHudMemDc = CreateCompatibleDC(WindowDc);
+	}
+	if (gHudMemDc != NULL)
+	{
+		if (gHudMemBitmap != NULL && (gHudMemWidth != Width || gHudMemHeight != Height))
+		{
+			SelectObject(gHudMemDc, gHudMemOldBitmap);
+			DeleteObject(gHudMemBitmap);
+			gHudMemBitmap = NULL;
+		}
+		if (gHudMemBitmap == NULL)
+		{
+			gHudMemBitmap = CreateCompatibleBitmap(WindowDc, Width, Height);
+			gHudMemWidth = Width;
+			gHudMemHeight = Height;
+			if (gHudMemBitmap != NULL)
+			{
+				gHudMemOldBitmap = SelectObject(gHudMemDc, gHudMemBitmap);
+			}
+		}
+	}
+
+	HDC Dc = (gHudMemDc != NULL && gHudMemBitmap != NULL) ? gHudMemDc : WindowDc;
+	BOOL HighContrast = Hud__HighContrast();
+	COLORREF TextColor = GetSysColor(HighContrast ? COLOR_WINDOWTEXT : COLOR_BTNTEXT);
+	COLORREF AccentColor = GetSysColor(COLOR_HIGHLIGHT);
+	COLORREF AccentText = GetSysColor(COLOR_HIGHLIGHTTEXT);
+
+	FillRect(Dc, &Client, GetSysColorBrush(HighContrast ? COLOR_WINDOW : COLOR_BTNFACE));
+	FrameRect(Dc, &Client, GetSysColorBrush(COLOR_WINDOWFRAME));
+	if (HighContrast)
+	{
+		RECT Inner = { 1, 1, Client.right - 1, Client.bottom - 1 };
+		FrameRect(Dc, &Inner, GetSysColorBrush(COLOR_WINDOWFRAME));
+	}
+
+	SetBkMode(Dc, TRANSPARENT);
+
+	// State badge: STARTING, REC or PAUSED. The word carries the state; colour
+	// is never the only signal.
+	FillRect(Dc, &gHudStatusRect, GetSysColorBrush(COLOR_HIGHLIGHT));
+	SetBkMode(Dc, TRANSPARENT);
+	SetTextColor(Dc, AccentText);
+	SelectObject(Dc, gHudFontBold);
+	RECT Badge = gHudStatusRect;
+	LPCWSTR State = !gRecording ? L"STARTING" : (gHudPaused ? L"PAUSED" : L"REC");
+	DrawTextW(Dc, State, -1, &Badge,
+		DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+
+	SetTextColor(Dc, TextColor);
+	RECT Time = gHudTimeRect;
+	DrawTextW(Dc, gHudTimeText, -1, &Time,
+		DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+	SelectObject(Dc, gHudFont);
+	SetTextColor(Dc, gHudMicOff ? GetSysColor(COLOR_GRAYTEXT) : TextColor);
+	RECT MicLabel = gHudMicLabelRect;
+	DrawTextW(Dc, gHudMicOff ? L"Mic off" : L"Mic", -1, &MicLabel,
+		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+	Hud__FillMeter(Dc, &gHudMicMeterRect, gHudMicLevel, gHudMicOff);
+
+	SetTextColor(Dc, gHudSystemOff ? GetSysColor(COLOR_GRAYTEXT) : TextColor);
+	RECT SystemLabel = gHudSystemLabelRect;
+	DrawTextW(Dc, gHudSystemOff ? L"System off" : L"System", -1, &SystemLabel,
+		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+	Hud__FillMeter(Dc, &gHudSystemMeterRect, gHudSystemLevel, gHudSystemOff);
+
+	SetTextColor(Dc, gHudDiskWarn ? AccentColor : TextColor);
+	RECT Disk = gHudDiskRect;
+	DrawTextW(Dc, gHudDiskText, -1, &Disk,
+		DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+
+	if (Dc != WindowDc)
+	{
+		BitBlt(WindowDc, 0, 0, Width, Height, Dc, 0, 0, SRCCOPY);
+	}
+	EndPaint(Window, &Paint);
+}
+
+static void Hud__DrawControls(HWND Window)
+{
+	PAINTSTRUCT Paint;
+	HDC Dc = BeginPaint(Window, &Paint);
+	RECT Client = { 0 };
+	GetClientRect(Window, &Client);
+	FillRect(Dc, &Client, GetSysColorBrush(Hud__HighContrast() ? COLOR_WINDOW : COLOR_BTNFACE));
+	EndPaint(Window, &Paint);
+}
+
+static UINT64 Hud__ActiveMilliseconds(void)
+{
+	if (!gRecording || gRecordingStartTime == 0 || gTickFreq.QuadPart == 0)
+	{
+		return 0;
+	}
+	UINT64 Now = gRecordingPaused ? gRecordingPauseStartTime : NowQpc();
+	UINT64 Active = AdjustRecordingTime(Now);
+	if (Active <= gRecordingStartTime)
+	{
+		return 0;
+	}
+	return MFllMulDiv(Active - gRecordingStartTime, 1000, gTickFreq.QuadPart, 0);
+}
+
+static void Hud__UpdateClock(HWND Window)
+{
+	UINT64 TotalSeconds = Hud__ActiveMilliseconds() / 1000;
+	WCHAR Text[32];
+	_snwprintf_s(Text, _countof(Text), _TRUNCATE, L"%02llu:%02llu:%02llu",
+		(unsigned long long)(TotalSeconds / 3600),
+		(unsigned long long)((TotalSeconds / 60) % 60),
+		(unsigned long long)(TotalSeconds % 60));
+
+	BOOL Paused = gRecordingPaused != 0;
+	BOOL Changed = lstrcmpW(Text, gHudTimeText) != 0 || Paused != gHudPaused;
+	StrCpyNW(gHudTimeText, Text, _countof(gHudTimeText));
+	gHudPaused = Paused;
+	if (gHudPauseButton != NULL)
+	{
+		SetWindowTextW(gHudPauseButton, Paused ? L"Resume recording" : L"Pause recording");
+	}
+	if (Changed)
+	{
+		InvalidateRect(Window, NULL, FALSE);
+	}
+}
+
+static int Hud__MeterPercent(float Level)
+{
+	if (Level <= 0.0f)
+	{
+		return 0;
+	}
+	int Percent = (int)(sqrtf(Level) * 100.0f + 0.5f);
+	return min(100, Percent);
+}
+
+// Read the capture thread's non-consuming peak. The HUD keeps the running
+// session maximum as well, so C1's 5-second test still reports whether a source
+// moved even when the HUD sampled it every 100 ms.
+static float Hud__ReadPeak(AudioCapture* Capture, BOOL Started, float* SessionMax)
+{
+	if (!Started || Capture->RecordClient == NULL)
+	{
+		return -1.0f;
+	}
+	float Peak = AudioCapture_GetPeakLevel(Capture);
+	if (Peak > *SessionMax)
+	{
+		*SessionMax = Peak;
+	}
+	return Peak;
+}
+
+static void Hud__UpdateAudio(HWND Window)
+{
+	float Mic = 0.0f;
+	float System = 0.0f;
+	BOOL MicOff = !gConfig.CaptureMicrophone;
+	BOOL SystemOff = !gConfig.CaptureAudio;
+	if (gRecording)
+	{
+		Mic = Hud__ReadPeak(&gMicAudio, gRecordingSession.Microphone, &gRecordingMicAudioPeak);
+		System = Hud__ReadPeak(&gAudio, gRecordingSession.SystemAudio, &gRecordingSystemAudioPeak);
+		MicOff = Mic < 0.0f;
+		SystemOff = System < 0.0f;
+	}
+	if (MicOff)
+	{
+		Mic = 0.0f;
+	}
+	if (SystemOff)
+	{
+		System = 0.0f;
+	}
+
+	// Peak-hold decay: one quiet block must not make the bar fall instantly.
+	gHudMicLevel = fmaxf(Mic, gHudMicLevel * 0.7f);
+	gHudSystemLevel = fmaxf(System, gHudSystemLevel * 0.7f);
+	if (gHudMicLevel < 0.003f)
+	{
+		gHudMicLevel = 0.0f;
+	}
+	if (gHudSystemLevel < 0.003f)
+	{
+		gHudSystemLevel = 0.0f;
+	}
+
+	int MicPercent = Hud__MeterPercent(gHudMicLevel);
+	int SystemPercent = Hud__MeterPercent(gHudSystemLevel);
+	if (MicOff != gHudMicOff || SystemOff != gHudSystemOff ||
+		abs(MicPercent - gHudMicPercent) >= 1 || abs(SystemPercent - gHudSystemPercent) >= 1)
+	{
+		gHudMicOff = MicOff;
+		gHudSystemOff = SystemOff;
+		gHudMicPercent = MicPercent;
+		gHudSystemPercent = SystemPercent;
+		InvalidateRect(Window, NULL, FALSE);
+	}
+}
+
+static void Hud__FormatFree(UINT64 Bytes, WCHAR* Out, size_t Count)
+{
+	UINT64 MB = Bytes / (1024ull * 1024ull);
+	if (MB >= 1024ull * 1024ull)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Free: %.1f TB",
+			(double)Bytes / (1024.0 * 1024.0 * 1024.0 * 1024.0));
+	}
+	else if (MB >= 1024)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Free: %.1f GB",
+			(double)Bytes / (1024.0 * 1024.0 * 1024.0));
+	}
+	else
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Free: %llu MB", (unsigned long long)MB);
+	}
+}
+
+static void Hud__UpdateDisk(HWND Window)
+{
+	WCHAR Text[96];
+	BOOL Warn = FALSE;
+	if (gDiskFreeSnapshotValid)
+	{
+		Hud__FormatFree(gDiskFreeSnapshotBytes, Text, _countof(Text));
+		Warn = gDiskFreeSnapshotWarn;
+		if (Warn)
+		{
+			lstrcatW(Text, L" (low)");
+		}
+	}
+	else
+	{
+		// A failed query is unknown, never zero.
+		lstrcpyW(Text, L"Free: unknown");
+	}
+
+	if (lstrcmpW(Text, gHudDiskText) != 0 || Warn != gHudDiskWarn)
+	{
+		lstrcpyW(gHudDiskText, Text);
+		gHudDiskWarn = Warn;
+		InvalidateRect(Window, NULL, FALSE);
+	}
+}
+
+static void Hud__Command(HWND Window, int Control)
+{
+	if (Control == ID_HUD_PAUSE)
+	{
+		if (gRecording)
+		{
+			TogglePauseRecording();
+			Hud__UpdateClock(Window);
+		}
+		return;
+	}
+	if (Control == ID_HUD_STOP)
+	{
+		if (gRecording)
+		{
+			PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+		}
+		else
+		{
+			// Start is still opening devices. Honour the click as soon as the
+			// recording reaches its start point.
+			gHudStopPending = TRUE;
+		}
+		return;
+	}
+}
+
+static LRESULT CALLBACK Hud__WindowProc(HWND Window, UINT Message, WPARAM WParam, LPARAM LParam)
+{
+	if (Window == gHudControlsWindow)
+	{
+		switch (Message)
+		{
+		case WM_ERASEBKGND:
+			return 1;
+		case WM_PAINT:
+			Hud__DrawControls(Window);
+			return 0;
+		case WM_COMMAND:
+			Hud__Command(gHudWindow, LOWORD(WParam));
+			return 0;
+		case WM_MOUSEACTIVATE:
+			return MA_NOACTIVATE;
+		case WM_DESTROY:
+			if (gHudControlsWindow == Window)
+			{
+				gHudControlsWindow = NULL;
+			}
+			return 0;
+		}
+		return DefWindowProcW(Window, Message, WParam, LParam);
+	}
+
+	switch (Message)
+	{
+	case WM_NCHITTEST:
+		// The card also carries WS_EX_TRANSPARENT, which is what lets clicks
+		// reach other processes. This is a second guard for same-thread windows.
+		return HTTRANSPARENT;
+
+	case WM_MOUSEACTIVATE:
+		return MA_NOACTIVATE;
+
+	case WM_ERASEBKGND:
+		return 1;
+
+	case WM_PAINT:
+		Hud__DrawCard(Window);
+		return 0;
+
+	case WM_TIMER:
+		if (WParam == CAMSTUDIO_HUD_AUDIO_TIMER)
+		{
+			Hud__UpdateAudio(Window);
+			return 0;
+		}
+		if (WParam == CAMSTUDIO_HUD_CLOCK_TIMER)
+		{
+			Hud__UpdateClock(Window);
+			return 0;
+		}
+		if (WParam == CAMSTUDIO_HUD_DISK_TIMER)
+		{
+			Hud__UpdateDisk(Window);
+			return 0;
+		}
+		return 0;
+
+	case WM_DPICHANGED:
+		Hud__CreateFonts(Window);
+		if (gHudPauseButton != NULL)
+		{
+			SendMessageW(gHudPauseButton, WM_SETFONT, (WPARAM)gHudFont, TRUE);
+		}
+		if (gHudStopButton != NULL)
+		{
+			SendMessageW(gHudStopButton, WM_SETFONT, (WPARAM)gHudFont, TRUE);
+		}
+		Hud__Layout(Window);
+		InvalidateRect(Window, NULL, FALSE);
+		return 0;
+
+	case WM_DESTROY:
+		KillTimer(Window, CAMSTUDIO_HUD_AUDIO_TIMER);
+		KillTimer(Window, CAMSTUDIO_HUD_CLOCK_TIMER);
+		KillTimer(Window, CAMSTUDIO_HUD_DISK_TIMER);
+		Hud__DeleteFonts();
+		if (gHudMemDc != NULL)
+		{
+			if (gHudMemBitmap != NULL)
+			{
+				SelectObject(gHudMemDc, gHudMemOldBitmap);
+				DeleteObject(gHudMemBitmap);
+				gHudMemBitmap = NULL;
+			}
+			DeleteDC(gHudMemDc);
+			gHudMemDc = NULL;
+		}
+		else if (gHudMemBitmap != NULL)
+		{
+			DeleteObject(gHudMemBitmap);
+			gHudMemBitmap = NULL;
+		}
+		gHudMemWidth = 0;
+		gHudMemHeight = 0;
+		if (gHudWindow == Window)
+		{
+			gHudWindow = NULL;
+			gHudPauseButton = NULL;
+			gHudStopButton = NULL;
+		}
+		return 0;
+	}
+
+	return DefWindowProcW(Window, Message, WParam, LParam);
+}
+
+static void Hud__RegisterClass(void)
+{
+	if (gHudClassRegistered)
+	{
+		return;
+	}
+	WNDCLASSEXW WindowClass =
+	{
+		.cbSize = sizeof(WindowClass),
+		.style = 0,
+		.lpfnWndProc = Hud__WindowProc,
+		.hInstance = GetModuleHandleW(NULL),
+		.hCursor = gCursorArrow,
+		.lpszClassName = CAMSTUDIO_HUD_CLASS,
+	};
+	if (RegisterClassExW(&WindowClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS)
+	{
+		gHudClassRegistered = TRUE;
+	}
+}
+
+static void Hud_Close(void)
+{
+	HWND Window = gHudWindow;
+	gHudWindow = NULL;
+	gHudPauseButton = NULL;
+	gHudStopButton = NULL;
+	if (gHudControlsWindow != NULL && IsWindow(gHudControlsWindow))
+	{
+		DestroyWindow(gHudControlsWindow);
+	}
+	gHudControlsWindow = NULL;
+	if (Window != NULL && IsWindow(Window))
+	{
+		DestroyWindow(Window);
+	}
+}
+
+static void Hud_Show(HMONITOR Monitor)
+{
+	if (!gConfig.ShowRecordingHUD || gCliOneShot || gAppClosing)
+	{
+		return;
+	}
+	Hud_Close();
+
+	if (Monitor == NULL)
+	{
+		Monitor = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+	}
+	MONITORINFO Info = { .cbSize = sizeof(Info) };
+	if (Monitor == NULL || !GetMonitorInfoW(Monitor, &Info))
+	{
+		return;
+	}
+
+	Hud__RegisterClass();
+	if (!gHudClassRegistered)
+	{
+		return;
+	}
+
+	// Create the card on the recorded monitor so GetDpiForWindow measures the
+	// right scaling before the final bottom-right placement.
+	int StartX = Info.rcWork.right - 1;
+	int StartY = Info.rcWork.bottom - 1;
+	HWND Window = CreateWindowExW(
+		WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+		CAMSTUDIO_HUD_CLASS, L"CamStudio recording HUD", WS_POPUP,
+		StartX, StartY, 1, 1, gWindow, NULL, GetModuleHandleW(NULL), NULL);
+	if (Window == NULL)
+	{
+		return;
+	}
+	gHudWindow = Window;
+	Hud__CreateFonts(Window);
+
+	gHudControlsWindow = CreateWindowExW(
+		WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+		CAMSTUDIO_HUD_CLASS, L"CamStudio recording HUD controls", WS_POPUP,
+		StartX, StartY, 1, 1, Window, NULL, GetModuleHandleW(NULL), NULL);
+	if (gHudControlsWindow == NULL)
+	{
+		Hud_Close();
+		return;
+	}
+
+	gHudPauseButton = CreateWindowExW(0, L"BUTTON", L"Pause recording",
+		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
+		gHudControlsWindow, (HMENU)(INT_PTR)ID_HUD_PAUSE, GetModuleHandleW(NULL), NULL);
+	gHudStopButton = CreateWindowExW(0, L"BUTTON", L"Stop recording",
+		WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 0, 0, 0, 0,
+		gHudControlsWindow, (HMENU)(INT_PTR)ID_HUD_STOP, GetModuleHandleW(NULL), NULL);
+	if (gHudPauseButton == NULL || gHudStopButton == NULL)
+	{
+		Hud_Close();
+		return;
+	}
+	SendMessageW(gHudPauseButton, WM_SETFONT, (WPARAM)gHudFont, TRUE);
+	SendMessageW(gHudStopButton, WM_SETFONT, (WPARAM)gHudFont, TRUE);
+	// Pause is meaningless until the encoder is actually running. Stop is
+	// accepted during setup and honoured as soon as recording starts.
+	EnableWindow(gHudPauseButton, FALSE);
+
+	SetLayeredWindowAttributes(Window, 0, 255, LWA_ALPHA);
+	Hud__Layout(Window);
+
+	// Set display affinity while both windows are still hidden. If the OS
+	// cannot exclude them, do not show a HUD at all: a black or captured card
+	// in the recording is worse than no HUD.
+	if (!SetWindowDisplayAffinity(Window, WDA_EXCLUDEFROMCAPTURE) ||
+		!SetWindowDisplayAffinity(gHudControlsWindow, WDA_EXCLUDEFROMCAPTURE))
+	{
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+		WCHAR Trace[96];
+		StrFormat(Trace, L"hud.exclude_failed error=%u", GetLastError());
+		AppendStopTrace(Trace);
+#endif
+		Hud_Close();
+		return;
+	}
+
+	gHudMicLevel = 0.0f;
+	gHudSystemLevel = 0.0f;
+	gHudMicPercent = 0;
+	gHudSystemPercent = 0;
+	gHudMicOff = gRecording ? !gRecordingSession.Microphone : !gConfig.CaptureMicrophone;
+	gHudSystemOff = gRecording ? !gRecordingSession.SystemAudio : !gConfig.CaptureAudio;
+	gHudPaused = gRecordingPaused != 0;
+	gHudStopPending = FALSE;
+	lstrcpyW(gHudTimeText, L"00:00:00");
+	lstrcpyW(gHudDiskText, L"Free: unknown");
+	gHudDiskWarn = FALSE;
+	Hud__UpdateClock(Window);
+	Hud__UpdateAudio(Window);
+	Hud__UpdateDisk(Window);
+
+	SetTimer(Window, CAMSTUDIO_HUD_AUDIO_TIMER, CAMSTUDIO_HUD_AUDIO_INTERVAL, NULL);
+	SetTimer(Window, CAMSTUDIO_HUD_CLOCK_TIMER, CAMSTUDIO_HUD_CLOCK_INTERVAL, NULL);
+	SetTimer(Window, CAMSTUDIO_HUD_DISK_TIMER, CAMSTUDIO_HUD_DISK_INTERVAL, NULL);
+
+	SetWindowPos(Window, HWND_TOPMOST, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+	SetWindowPos(gHudControlsWindow, HWND_TOPMOST, 0, 0, 0, 0,
+		SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_NOACTIVATE);
+	InvalidateRect(Window, NULL, FALSE);
+	InvalidateRect(gHudControlsWindow, NULL, FALSE);
+
+#if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
+	AppendStopTrace(L"hud.shown");
+#endif
+}
+
 static void StartRecording(ID3D11Device* Device, HWND Window)
 {
 	CancelDelayedCapture();
 	Recording__CloseSummary();
+	if (gHudWindow == NULL)
+	{
+		// The capture handlers show the HUD before their slow setup. This is a
+		// safety net for any other caller; it still happens before encoder or
+		// audio start.
+		Hud_Show(gRecordingMonitor);
+	}
 
 	if (!gCliOutputPath[0] && !EnsureOutputDirectoryExists(gConfig.OutputFolder))
 	{
 		ShowNotification(L"Output folder does not exist and could not be created.", L"Cannot Start Recording", NIIF_WARNING);
+		Hud_Close();
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -3270,6 +4119,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	if (!PathsReady)
 	{
 		ShowNotification(L"Cannot prepare output file path. Check output folder/path.", L"Cannot Start Recording", NIIF_WARNING);
+		Hud_Close();
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -3284,6 +4134,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	if (!PathRemoveFileSpecW(OutputDirectory) || OutputDirectory[0] == 0)
 	{
 		ShowNotification(L"Cannot prepare output folder. Check output folder/path.", L"Cannot Start Recording", NIIF_WARNING);
+		Hud_Close();
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -3312,12 +4163,15 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		StrFormat(Text,
 			L"Output folder is not writable.\n\nFolder: %ls\nError: %u (%ls)\n\nIf this is a OneDrive or protected folder, choose a local folder (for example C:\\Users\\<you>\\Videos\\CamStudio) or allow CamStudio through Windows Controlled Folder Access.",
 			OutputDirectory, OutputWriteError, Reason);
+		Hud_Close();
 		CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
 	}
 
+	UINT64 StartupFreeBytes = 0;
+	BOOL StartupFreeKnown = FALSE;
 	if (DiskGuardEnabled())
 	{
 		UINT64 FreeBytes = 0;
@@ -3332,6 +4186,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 				L"Folder: %ls\nError: %ls\n\n"
 				L"Check that the folder exists and is available, or choose another output folder in Settings.",
 				OutputDirectory, ErrorText);
+			Hud_Close();
 			if (gCliOneShot)
 			{
 				Recording__WriteCliWarning(Text);
@@ -3344,6 +4199,9 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			ID3D11Device_Release(Device);
 			return;
 		}
+
+		StartupFreeBytes = FreeBytes;
+		StartupFreeKnown = TRUE;
 
 		UINT64 GuardBytes = DiskGuardBytes();
 		if (FreeBytes < GuardBytes)
@@ -3358,6 +4216,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 				L"Folder: %ls\nFree space: %ls\nRequired: %ls (disk guard)\n\n"
 				L"Free some space on this drive, or choose another output folder in Settings.",
 				OutputDirectory, FreeText, GuardText);
+			Hud_Close();
 			if (gCliOneShot)
 			{
 				Recording__WriteCliWarning(Text);
@@ -3444,6 +4303,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		// ScreenCapture__GetRect returns {0} when the DWM bounds query fails, and a
 		// zero-sized encoder would copy into a null texture on the first frame.
 		ShowNotification(L"The selected window has no capture area. It may be minimized or off-screen.", L"Cannot Start Recording", NIIF_WARNING);
+		Hud_Close();
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -3463,6 +4323,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			HWND ApplicationWindow = gConfig.ApplicationLocalAudio && AudioCapture_CanCaptureApplicationLocal() ? Window : NULL;
 			if (!AudioCapture_Start(&gAudio, ApplicationWindow))
 			{
+				Hud_Close();
 				ShowNotification(L"Cannot capture audio!", L"Cannot Start Recording", NIIF_WARNING);
 				ScreenCapture_Stop(&gCapture);
 				ID3D11Device_Release(Device);
@@ -3482,6 +4343,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 				ShowNotification(L"Microphone capture failed.", L"Warning", NIIF_WARNING);
 				if (!StartedSystemAudio)
 				{
+					Hud_Close();
 					ScreenCapture_Stop(&gCapture);
 					ID3D11Device_Release(Device);
 					return;
@@ -3520,6 +4382,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 				ZeroMemory(&gAudio, sizeof(gAudio));
 			}
 		}
+		Hud_Close();
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
 		return;
@@ -3600,6 +4463,30 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 #endif
 	gRecording = TRUE;
 	StartDiskGuard(OutputDirectory);
+	if (StartupFreeKnown)
+	{
+		// The start-time guard check already has a fresh value; seed the HUD
+		// snapshot so free space is visible immediately.
+		gDiskFreeSnapshotBytes = StartupFreeBytes;
+		gDiskFreeSnapshotValid = TRUE;
+		gDiskFreeSnapshotWarn = DiskGuardEnabled() && StartupFreeBytes <= DiskWarningBytes();
+	}
+	if (gHudWindow != NULL)
+	{
+		// The HUD was shown before the slow setup; refresh it now that audio
+		// and encoder state are final. A Stop clicked during setup is honoured
+		// here rather than being ignored.
+		EnableWindow(gHudPauseButton, TRUE);
+		Hud__UpdateClock(gHudWindow);
+		Hud__UpdateAudio(gHudWindow);
+		Hud__UpdateDisk(gHudWindow);
+		InvalidateRect(gHudWindow, NULL, FALSE);
+		if (gHudStopPending)
+		{
+			gHudStopPending = FALSE;
+			PostMessageW(gWindow, WM_CAMSTUDIO_STOP_CAPTURE, 0, 0);
+		}
+	}
 	UpdateTrayIcon(GetCurrentTrayIcon());
 	UpdateRecordingTrayTitle();
 	gRecordingState = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
@@ -3622,6 +4509,11 @@ static void StopRecording(void)
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"stop.begin");
 #endif
+	// Remove the HUD before any stop work so it is gone before the last frames
+	// and cannot outlive the recording.
+	Hud_Close();
+	gRecordingMonitor = NULL;
+
 	// The summary and manifest report the wall-clock window as well as the
 	// file timeline; capture it before any stop work can take seconds.
 	GetSystemTimePreciseAsFileTime(&gRecordingEndUtc);
@@ -3737,9 +4629,25 @@ static void StopRecording(void)
 	gRecordingMicAudioOverflow = gMicAudio.RecordClient
 		? atomic_load_explicit(&gMicAudio.OverflowCount, memory_order_relaxed) : 0;
 	// The pre-flight test reports whether the source was actually moving. Read
-	// the capture thread's peak before the clients are stopped and zeroed.
-	gRecordingSystemAudioPeak = gAudio.RecordClient ? AudioCapture_GetPeakLevel(&gAudio) : 0.0f;
-	gRecordingMicAudioPeak = gMicAudio.RecordClient ? AudioCapture_GetPeakLevel(&gMicAudio) : 0.0f;
+	// the capture thread's peak before the clients are stopped and zeroed. The
+	// HUD reads the same non-consuming peak every 100 ms and keeps a running
+	// maximum, so combine that with the last snapshot instead of overwriting it.
+	if (gAudio.RecordClient)
+	{
+		float Peak = AudioCapture_GetPeakLevel(&gAudio);
+		if (Peak > gRecordingSystemAudioPeak)
+		{
+			gRecordingSystemAudioPeak = Peak;
+		}
+	}
+	if (gMicAudio.RecordClient)
+	{
+		float Peak = AudioCapture_GetPeakLevel(&gMicAudio);
+		if (Peak > gRecordingMicAudioPeak)
+		{
+			gRecordingMicAudioPeak = Peak;
+		}
+	}
 	// Only tear down the audio clients if we actually own them. A timed-out
 	// acquire means the audio thread is still inside them; touching them then
 	// would be a use-after-free, so the recording is abandoned instead.
@@ -4049,15 +4957,26 @@ static void CaptureWindowHandle(HWND Window)
 		return;
 	}
 
+	// The recorded monitor is the one holding the largest part of the window,
+	// not the tray window's monitor.
+	gRecordingMonitor = MonitorFromWindow(Window, MONITOR_DEFAULTTONEAREST);
+	if (gRecordingMonitor == NULL)
+	{
+		gRecordingMonitor = MonitorFromPoint((POINT){ 0, 0 }, MONITOR_DEFAULTTOPRIMARY);
+	}
+	Hud_Show(gRecordingMonitor);
+
 	ID3D11Device* Device = CreateDevice();
 	if (!Device)
 	{
+		Hud_Close();
 		return;
 	}
 
 	if (!ScreenCapture_CreateForWindow(&gCapture, Device, Window, gConfig.OnlyClientArea, !gConfig.KeepRoundedWindowCorners))
 	{
 		ID3D11Device_Release(Device);
+		Hud_Close();
 		ShowNotification(L"Cannot record selected window!", L"Error", NIIF_WARNING);
 		return;
 	}
@@ -4078,14 +4997,19 @@ static void CaptureMonitorHandle(HMONITOR Monitor)
 		return;
 	}
 
+	gRecordingMonitor = Monitor;
+	Hud_Show(gRecordingMonitor);
+
 	ID3D11Device* Device = CreateDevice();
 	if (!Device)
 	{
+		Hud_Close();
 		return;
 	}
 
 	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, Monitor, NULL))
 	{
+		Hud_Close();
 		ShowNotification(L"Cannot record selected monitor!", L"Error", NIIF_WARNING);
 		return;
 	}
@@ -4110,14 +5034,19 @@ static void CaptureRegionTarget(HMONITOR Monitor, const RECT* Rect)
 		return;
 	}
 
+	gRecordingMonitor = Monitor;
+	Hud_Show(gRecordingMonitor);
+
 	ID3D11Device* Device = CreateDevice();
 	if (!Device)
 	{
+		Hud_Close();
 		return;
 	}
 
 	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, Monitor, Rect))
 	{
+		Hud_Close();
 		ShowNotification(L"Cannot record monitor!", L"Error", NIIF_WARNING);
 		return;
 	}
@@ -4248,15 +5177,20 @@ static void CaptureRegion(void)
 	SetWindowLongW(gWindow, GWL_EXSTYLE, ExStyle);
 	SetLayeredWindowAttributes(gWindow, RGB(255, 0, 255), 0, LWA_COLORKEY);
 
+	gRecordingMonitor = gRectMonitor;
+	Hud_Show(gRecordingMonitor);
+
 	ID3D11Device* Device = CreateDevice();
 	if (!Device)
 	{
+		Hud_Close();
 		CaptureRegionRelease();
 		return;
 	}
 
 	if (!ScreenCapture_CreateForMonitor(&gCapture, Device, gRectMonitor, &Rect))
 	{
+		Hud_Close();
 		ShowNotification(L"Cannot record monitor!", L"Error", NIIF_WARNING);
 		CaptureRegionRelease();
 		return;
@@ -6399,6 +7333,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		gAppClosing = TRUE;
 		Preflight_Close();
 		CancelDelayedCapture();
+		Hud_Close();
 		if (gRecording)
 		{
 			StopRecording();
