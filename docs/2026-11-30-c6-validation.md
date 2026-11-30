@@ -7,6 +7,8 @@
 **Binary SHA-256:** `E2BBD1D4D4D3D2D17C4C60C969075855BB92BEC172F96DAEA79CACD129017557`
 (154,112 bytes), also in
 `C:\DEV\B6TEST\evidence\roadmap-c6-disk-guard-2026-11-30\build\binary-sha256.txt`.
+GitHub Actions x64 and arm64 builds pass for the code commit (run
+46429825926).
 
 This is the validation record for C6. Raw evidence, including the test-only
 hook source, traces, screenshots, recordings, ffprobe output and `certutil`
@@ -101,7 +103,7 @@ is killed on every stop path.
 | Final rebuilt binary smoke | pass; normal exit 0 and guard stop exit 3, MP4 decoded, hash matched |
 | No new network calls | pass; 0 TCP/UDP endpoints over a 10 s recording |
 | Guard disabled with `MinFreeSpaceMB=0` | pass; exit 0, no disk trace lines |
-| GitHub Actions x64 + arm64 | recorded after the branch was pushed |
+| GitHub Actions x64 + arm64 | pass, run 46429825926 |
 
 ## Evidence highlights
 
