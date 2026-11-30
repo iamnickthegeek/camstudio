@@ -3883,6 +3883,14 @@ static LRESULT CALLBACK Hud__WindowProc(HWND Window, UINT Message, WPARAM WParam
 
 	case WM_DPICHANGED:
 		Hud__CreateFonts(Window);
+		if (gHudPauseButton != NULL)
+		{
+			SendMessageW(gHudPauseButton, WM_SETFONT, (WPARAM)gHudFont, TRUE);
+		}
+		if (gHudStopButton != NULL)
+		{
+			SendMessageW(gHudStopButton, WM_SETFONT, (WPARAM)gHudFont, TRUE);
+		}
 		Hud__Layout(Window);
 		InvalidateRect(Window, NULL, FALSE);
 		return 0;
