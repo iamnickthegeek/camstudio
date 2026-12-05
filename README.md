@@ -23,6 +23,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - Configurable output folder and optional "open when finished" behavior
 - Pre-flight check panel with a target preview (monitor, window or region), live microphone and system-audio meters, free disk space, an approximate recording time, the encoder settings and a kept 5-second test ([details](docs/2026-11-30-c1-validation.md))
 - Recording HUD while a recording is running: `STARTING`/`REC`/`PAUSED`, elapsed time with pauses excluded, microphone and system levels, free space and pause/resume/stop, excluded from the output with display affinity and click-through outside its controls ([details](docs/2026-11-30-c2-validation.md))
+- Tray health tooltip with `Ready`, `Recording` and `Paused` elapsed time and a `Problem` reason, using the same pause-excluded clock as the HUD ([details](docs/2026-12-05-c7-validation.md))
 - Post-recording summary with duration, resolution, frame rate, audio, drops and size, plus Open, Show in folder, Copy path and Delete
 - JSON manifest beside every finished recording with SHA-256, UTC timestamps, the settings actually used and drop counters ([schema](docs/recording-manifest.md))
 - Local diagnostic report from the tray menu: a chosen folder with app, Windows, GPU/driver and settings details plus the tail of opt-in diagnostics, no recording content and nothing uploaded ([details](docs/2026-11-30-c5-validation.md))
