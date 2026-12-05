@@ -1,11 +1,12 @@
-# C7 tray health tooltip - validation
+﻿# C7 tray health tooltip - validation
 
 **Status:** passed on the reference machine, 5 December 2026
 **Branch:** `feat/3.4-c7-tray-health`, stacked on `feat/3.4-c5-crash-bundle`
 **Build:** `build.cmd x64` with CamStudio closed, `/W3 /WX`, no warnings
 **Version:** unchanged at 3.3.0 (no release was cut)
+**Build label:** `v3.3.0-23-g956a9ba`
 **Binary SHA-256:**
-`E4BF58634419DCC01482BE447A3CB73BCB0E462D80F3BE4937A7BE8F83EB4D3F`
+`40C526F35FED58E9B75BBBD6C6ECC65B0AA77A483870C797683A3E75A347AA54`
 (222,720 bytes), also in `build\binary-sha256.txt` in the evidence folder.
 GitHub Actions x64 and arm64 results are reported after the push.
 
@@ -255,3 +256,4 @@ SHA-256 is above. This is the same tooltip-capture approach used for C6.
   normal stop.
 - Evidence subfolders: `build`, `tooltip`, `pause`, `disk`, `problem`, `cli`,
   `network`, `regression`, `hooks`.
+
