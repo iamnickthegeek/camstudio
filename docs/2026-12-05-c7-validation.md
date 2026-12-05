@@ -117,6 +117,7 @@ balloon is posted for the problem state.
 |---|---|
 | `build.cmd x64`, CamStudio closed, no warnings | pass |
 | Idle tooltip | pass; hook log `add_icon ... text=CamStudio - Ready` |
+| Tooltip rendered on hover | pass; `CamStudio - Ready` shown for the live icon in the hidden-icons overflow (`docs/images/c7-tray-tooltip-ready.png`). The visible camera icon was a stale dead icon |
 | Start | pass; `Recording 00:00:00`, then 00:00:01, 00:00:02 each second |
 | Pause | pass; `Paused 00:00:07`, clock frozen for 8.8 s, no timer refreshes |
 | Resume | pass; continued at `Recording 00:00:07` |
@@ -192,23 +193,29 @@ A normal stop after the change:
 
 ![Normal summary](images/c7-normal-summary.png)
 
-### Known gap: the tooltip is not rendered on this machine
+### Tooltip rendering
 
-Windows did not render the tray tooltip here, the same rendering gap recorded in
-C6 for the balloon. Hovering the icon highlighted it but no tip window appeared.
-`docs/images/c7-tray-recording.png` therefore shows the icon state, not the
-tooltip text.
+The first hover tests targeted a stale camera icon left on the taskbar by
+force-killed test instances, so no tooltip appeared. The live icon was in the
+hidden-icons overflow. Opening the overflow and hovering the live icon showed
+`CamStudio - Ready`:
 
-The exact tooltip strings were read with the test-only hook, which logs what
-`Tray__TooltipText` passed to `Shell_NotifyIconW` at every state change and
-timer tick. The production binary rebuilt without the hook is the one whose
-SHA-256 is above. This is the same tooltip-capture approach used for C6.
+![Tray tooltip in the hidden-icons overflow](images/c7-tray-tooltip-ready.png)
+
+The OS does render tray tooltips: the built-in volume icon and a plain .NET
+`NotifyIcon` test both showed theirs. The stale icon has no owning process and
+therefore no tooltip until Explorer is restarted. The exact tooltip strings were
+also read with the test-only hook, which logs what `Tray__TooltipText` passed to
+`Shell_NotifyIconW` at every state change and timer tick. The production binary
+rebuilt without the hook is the one whose SHA-256 is above.
 
 ## Known gaps
 
-- **Tray tooltip rendering is unproven on this Windows installation.** The
-  strings are correct and `NIM_MODIFY` succeeds, but the OS did not draw the
-  tip. This matches the C6 balloon gap and should be checked on another machine.
+- **The test machine accumulated stale notification-area icons.** Force-killed
+  validation runs cannot call `NIM_DELETE`, so dead camera icons remained on the
+  taskbar and had no tooltip. This is an environment artifact, not a C7 defect:
+  the live icon's tooltip rendered once the live icon was hovered, and a normal
+  Exit/Explorer restart clears the dead entries.
 - **`Starting...` was not added.** The existing capture path has no tray state
   before the encoder runs (the HUD has its own `STARTING` badge), so the
   roadmap's conditional item was left at the current behaviour. Idle stays
