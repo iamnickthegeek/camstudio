@@ -1,7 +1,7 @@
 # CamStudio usability roadmap
 
 **Status:** Draft for review
-**Last updated:** 29 November 2026
+**Last updated:** 5 December 2026
 **Applies to:** CamStudio 3.4-3.7 (provisional)
 **Owner:** Nick
 **Scope:** usability, reliability and accessibility of the desktop app
@@ -214,6 +214,17 @@ Risk is delivery risk, not user risk.
 
 - Tooltip states: Ready, Recording 00:12:34, Paused, Problem.
 - No new notification spam.
+- Status: passed on the reference machine, 5 December 2026. See
+  `docs/2026-12-05-c7-validation.md` for the state table, problem triggers, C6
+  interaction, test table and evidence. One builder produces
+  `CamStudio - Ready`, `Recording 00:12:34`, `Paused 00:12:34` and
+  `Problem - <reason>`; the clock is the C2 active timeline with pauses
+  excluded, refreshed by a 1-second timer only while recording and not paused.
+  Start, pause, resume, stop, low-space warning/clear and the problem states
+  update immediately, with no new balloon, second icon or network call. Start
+  failure, write failure/encoder timeout, manifest failure and a C6 guard stop
+  set the problem state, which clears on the next successful start or a
+  restart. The rest of 3.4 remains open.
 
 ### Test plan
 
@@ -673,3 +684,8 @@ telemetry, and the portable single exe stays.
   and settings details plus the capped tail of opt-in diagnostics, no recording
   content, paths redacted by default, atomic and local only; the rest of 3.4
   remains open.
+- 5 December 2026: C7 (tray health tooltip) passed its acceptance criteria on the
+  reference machine: one tooltip builder with Ready, Recording and Paused
+  elapsed time and problem states, the same pause-excluded clock as the C2 HUD,
+  a 1-second timer only while recording, and no new balloons or network calls;
+  the rest of 3.4 remains open.

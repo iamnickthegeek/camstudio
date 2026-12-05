@@ -37,6 +37,11 @@ Changelog
  * redact the output folder, user profile, settings file, program folder, computer name, user name and microphone device id by default, in the text files and inside the copied diagnostic bytes; opt in to include them as written
  * build the report atomically in a temporary sibling folder, scan it for `.mp4`, `.wav`, `.json`, screenshots and `RECOVERED-RECORDINGS.txt`, then rename it into place; a failure removes the temporary folder and leaves the app running
  * show a completion window with the report path, final size, redaction choice and Open folder / Close; record 2.0 MB reports with diagnostics on, 4.8 KB with diagnostics off, 0 TCP and 0 UDP endpoints, and UI states at 225% and 100%; see `docs/2026-11-30-c5-validation.md`
+ * add the C7 tray health tooltip through one text builder: `CamStudio - Ready`, `Recording 00:12:34`, `Paused 00:12:34` and `Problem - <short reason>`; the clock is the C2 QPC active timeline with pauses excluded, refreshing on a 1-second timer only while recording and not paused
+ * update the tooltip immediately on start, pause, resume, stop, low-space warning and clear, and problem; send only `NIM_MODIFY`/`NIF_TIP`, so there is no new balloon, no second icon and nothing in the capture or encode path
+ * add problem states for a start that never began (`recording did not start`), a write failure or encoder timeout (`recording ended early`), a manifest write failure (`manifest not written`) and a C6 guard stop (`low disk space` or `output folder unavailable`); the first reason wins and clears on the next successful start or a restart, not by opening the tray menu
+ * keep C6's threshold, 2-second check, balloon and guard-stop logic; only the tooltip gains the elapsed time and the paused wording, for example `Recording 00:12:34 - low disk space` and `Paused 00:12:34 - low disk space`
+ * validate idle, recording, pause/resume/stop, the frozen clock, low-space warning and clear, guard stop, paused low space, start refusal, manifest failure, forced write failure, recovery, CLI exit codes 0/1/2/3, no tray timer in CLI, C1/C2/C3/C4/C6 regressions and 0 TCP/0 UDP; see `docs/2026-12-05-c7-validation.md`
 
 ##### 2026.11.27 (3.3.0)
  * version 3.3.0: smoother capture under load, steadier audio sync, and safer defaults
