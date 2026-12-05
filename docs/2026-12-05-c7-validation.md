@@ -8,7 +8,8 @@
 **Binary SHA-256:**
 `40C526F35FED58E9B75BBBD6C6ECC65B0AA77A483870C797683A3E75A347AA54`
 (222,720 bytes), also in `build\binary-sha256.txt` in the evidence folder.
-GitHub Actions x64 and arm64 results are reported after the push.
+GitHub Actions x64 and arm64 builds pass for this branch (run 47506456350,
+head `3e9f340`).
 
 The raw evidence, including the exact tooltip log, test-only hook source, build
 logs, recordings, manifests, `certutil` output and network samples, is on the
@@ -142,7 +143,7 @@ balloon is posted for the problem state.
 | C6 warning, clear and guard stop | pass; see above |
 | 100/150/200% DPI | not applicable; the tooltip is OS-drawn text and C7 adds no window |
 | High contrast | not applicable; no new colours or window |
-| GitHub Actions x64 + arm64 | reported after the push |
+| GitHub Actions x64 + arm64 | pass, run 47506456350 |
 
 ## Evidence highlights
 
