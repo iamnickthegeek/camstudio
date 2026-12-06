@@ -103,6 +103,12 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define CAMSTUDIO_PREFLIGHT_INFO_TIMER        6
 #define CAMSTUDIO_PREFLIGHT_INFO_INTERVAL     2000 // msec
 
+// C7 tray health. One clock timer runs only while a recording is active and
+// not paused; the tooltip also updates immediately on every state change.
+#define CAMSTUDIO_TRAY_HEALTH_TIMER           7
+#define CAMSTUDIO_TRAY_HEALTH_INTERVAL        1000 // msec
+#define CAMSTUDIO_TRAY_TIP_CHARS              128
+
 #define ID_PREFLIGHT_MODE       2100
 #define ID_PREFLIGHT_TARGET     2101
 #define ID_PREFLIGHT_REFRESH    2102
@@ -269,6 +275,11 @@ static BOOL gCliMicEnabled;
 static BOOL gCliMinimize;
 static WCHAR gCliOutputPath[MAX_PATH];
 static int gExitCode;
+
+// C7 tray health. The reason is empty when the tray is not in a problem state.
+// A problem survives a normal stop and is cleared only by the next successful
+// start or a restart; it is never written to the INI.
+static WCHAR gTrayProblem[96];
 
 // Session values snapshotted at recording start. The manifest reports what was
 // actually used, not what the INI happens to say when stop finishes.
@@ -631,6 +642,95 @@ static void UpdateTrayTitle(LPCWSTR Title)
 	Shell_NotifyIconW(NIM_MODIFY, &Data);
 }
 
+// The active recording clock is shared by the tray tooltip (C7) and the HUD
+// (C2). Both must show the same value, so there is one timeline here.
+static UINT64 NowQpc(void);
+static UINT64 Recording__ActiveMilliseconds(void);
+static void Recording__FormatElapsedClock(WCHAR* Out, size_t Count, UINT64 Milliseconds);
+static void Tray__RefreshStatus(void);
+
+// Build the whole tray tooltip in one place. Every state keeps the words the
+// roadmap requires: Ready, Recording, Paused or Problem. szTip is 128
+// characters, so _TRUNCATE is the safe limit.
+static void Tray__TooltipText(WCHAR* Out, size_t Count)
+{
+	if (gTrayProblem[0] != 0)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"Problem - %ls", gTrayProblem);
+		return;
+	}
+	if (!gRecording)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"CamStudio - Ready");
+		return;
+	}
+
+	WCHAR Clock[16];
+	Recording__FormatElapsedClock(Clock, _countof(Clock), Recording__ActiveMilliseconds());
+	LPCWSTR State = gRecordingPaused ? L"Paused" : L"Recording";
+	if (gDiskGuardWarned)
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%ls %ls - low disk space", State, Clock);
+	}
+	else
+	{
+		_snwprintf_s(Out, Count, _TRUNCATE, L"%ls %ls", State, Clock);
+	}
+}
+
+static void Tray__RefreshStatus(void)
+{
+	if (gCliOneShot)
+	{
+		return;
+	}
+	WCHAR Text[CAMSTUDIO_TRAY_TIP_CHARS];
+	Tray__TooltipText(Text, _countof(Text));
+	UpdateTrayTitle(Text);
+}
+
+static void Tray__SetProblem(LPCWSTR Reason)
+{
+	if (gCliOneShot)
+	{
+		return;
+	}
+	// First reason wins: a later, smaller failure must not hide the guard stop
+	// or the write failure that actually ended the session.
+	if (gTrayProblem[0] == 0)
+	{
+		StrCpyNW(gTrayProblem, Reason, _countof(gTrayProblem));
+	}
+	Tray__RefreshStatus();
+}
+
+static void Tray__ClearProblem(void)
+{
+	if (gCliOneShot)
+	{
+		return;
+	}
+	gTrayProblem[0] = 0;
+}
+
+static void Tray__StartClock(void)
+{
+	if (gCliOneShot || gAppClosing || !gRecording || gRecordingPaused)
+	{
+		return;
+	}
+	SetTimer(gWindow, CAMSTUDIO_TRAY_HEALTH_TIMER, CAMSTUDIO_TRAY_HEALTH_INTERVAL, NULL);
+}
+
+static void Tray__StopClock(void)
+{
+	if (gCliOneShot)
+	{
+		return;
+	}
+	KillTimer(gWindow, CAMSTUDIO_TRAY_HEALTH_TIMER);
+}
+
 static void UpdateTrayIcon(HICON Icon)
 {
 	NOTIFYICONDATAW Data =
@@ -658,24 +758,9 @@ static HICON GetCurrentTrayIcon(void)
 
 static void UpdateRecordingTrayTitle(void)
 {
-	if (!gRecording)
-	{
-		UpdateTrayTitle(CAMSTUDIO_TITLE);
-	}
-	else if (gDiskGuardWarned)
-	{
-		UpdateTrayTitle(gRecordingPaused
-			? L"Recording (PAUSED) - low disk space"
-			: L"Recording - low disk space");
-	}
-	else if (gRecordingPaused)
-	{
-		UpdateTrayTitle(L"Recording (PAUSED)");
-	}
-	else
-	{
-		UpdateTrayTitle(L"Recording");
-	}
+	// Kept as the existing call-site name; all states now go through the one
+	// C7 tooltip builder.
+	Tray__RefreshStatus();
 }
 
 static HICON CreatePausedTrayIcon(HICON BaseIcon)
@@ -809,7 +894,7 @@ static void AddTrayIcon(HWND Window)
 		.uCallbackMessage = WM_CAMSTUDIO_COMMAND,
 		.hIcon = GetCurrentTrayIcon(),
 	};
-	StrCpyNW(Data.szTip, CAMSTUDIO_TITLE, _countof(Data.szTip));
+	Tray__TooltipText(Data.szTip, _countof(Data.szTip));
 	Shell_NotifyIconW(NIM_ADD, &Data);
 }
 
@@ -1110,6 +1195,32 @@ static UINT64 NowQpc(void)
 	LARGE_INTEGER Time;
 	QueryPerformanceCounter(&Time);
 	return (UINT64)Time.QuadPart;
+}
+
+// The one active recording timeline: QPC with pauses excluded. The tray
+// tooltip (C7) and the HUD (C2) both read this function.
+static UINT64 Recording__ActiveMilliseconds(void)
+{
+	if (!gRecording || gRecordingStartTime == 0 || gTickFreq.QuadPart == 0)
+	{
+		return 0;
+	}
+	UINT64 Now = gRecordingPaused ? gRecordingPauseStartTime : NowQpc();
+	UINT64 Active = AdjustRecordingTime(Now);
+	if (Active <= gRecordingStartTime)
+	{
+		return 0;
+	}
+	return MFllMulDiv(Active - gRecordingStartTime, 1000, gTickFreq.QuadPart, 0);
+}
+
+static void Recording__FormatElapsedClock(WCHAR* Out, size_t Count, UINT64 Milliseconds)
+{
+	UINT64 TotalSeconds = Milliseconds / 1000;
+	_snwprintf_s(Out, Count, _TRUNCATE, L"%02llu:%02llu:%02llu",
+		(unsigned long long)(TotalSeconds / 3600),
+		(unsigned long long)((TotalSeconds / 60) % 60),
+		(unsigned long long)(TotalSeconds % 60));
 }
 
 static UINT64 ElapsedMsSince(UINT64 Start)
@@ -1711,12 +1822,14 @@ static void TogglePauseRecording(void)
 	{
 		gRecordingPaused = TRUE;
 		gRecordingPauseStartTime = Time.QuadPart;
+		Tray__StopClock();
 	}
 	else
 	{
 		gRecordingPaused = FALSE;
 		gRecordingPausedTime += Time.QuadPart - gRecordingPauseStartTime;
 		gRecordingPauseStartTime = 0;
+		Tray__StartClock();
 	}
 
 	UpdateTrayIcon(GetCurrentTrayIcon());
@@ -2584,6 +2697,8 @@ static void Recording__WarnManifestFailure(const RecordingResult* Result)
 	{
 		ShowNotification(L"Recording saved, but its JSON manifest could not be written.", L"CamStudio", NIIF_WARNING);
 	}
+
+	Tray__SetProblem(L"manifest not written");
 
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"manifest.write_failed");
@@ -5062,7 +5177,7 @@ static void StopRecordingForDiskGuard(BOOL FolderUnavailable)
 	else
 	{
 		ShowNotification(Text, FolderUnavailable ? L"Output folder unavailable" : L"Low disk space", NIIF_WARNING);
-		UpdateRecordingTrayTitle();
+		Tray__SetProblem(FolderUnavailable ? L"output folder unavailable" : L"low disk space");
 	}
 	// A guard stop is not a normal user stop: scripts get exit code 3. The
 	// interactive app is unaffected (NoteRecordingProblem only sets CLI state).
@@ -5520,29 +5635,10 @@ static void Hud__DrawControls(HWND Window)
 	EndPaint(Window, &Paint);
 }
 
-static UINT64 Hud__ActiveMilliseconds(void)
-{
-	if (!gRecording || gRecordingStartTime == 0 || gTickFreq.QuadPart == 0)
-	{
-		return 0;
-	}
-	UINT64 Now = gRecordingPaused ? gRecordingPauseStartTime : NowQpc();
-	UINT64 Active = AdjustRecordingTime(Now);
-	if (Active <= gRecordingStartTime)
-	{
-		return 0;
-	}
-	return MFllMulDiv(Active - gRecordingStartTime, 1000, gTickFreq.QuadPart, 0);
-}
-
 static void Hud__UpdateClock(HWND Window)
 {
-	UINT64 TotalSeconds = Hud__ActiveMilliseconds() / 1000;
 	WCHAR Text[32];
-	_snwprintf_s(Text, _countof(Text), _TRUNCATE, L"%02llu:%02llu:%02llu",
-		(unsigned long long)(TotalSeconds / 3600),
-		(unsigned long long)((TotalSeconds / 60) % 60),
-		(unsigned long long)(TotalSeconds % 60));
+	Recording__FormatElapsedClock(Text, _countof(Text), Recording__ActiveMilliseconds());
 
 	BOOL Paused = gRecordingPaused != 0;
 	BOOL Changed = lstrcmpW(Text, gHudTimeText) != 0 || Paused != gHudPaused;
@@ -6049,6 +6145,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			L"Output folder is not writable.\n\nFolder: %ls\nError: %u (%ls)\n\nIf this is a OneDrive or protected folder, choose a local folder (for example C:\\Users\\<you>\\Videos\\CamStudio) or allow CamStudio through Windows Controlled Folder Access.",
 			OutputDirectory, OutputWriteError, Reason);
 		Hud_Close();
+		Tray__SetProblem(L"recording did not start");
 		CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
 		ScreenCapture_Stop(&gCapture);
 		ID3D11Device_Release(Device);
@@ -6078,6 +6175,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			}
 			else
 			{
+				Tray__SetProblem(L"recording did not start");
 				CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
 			}
 			ScreenCapture_Stop(&gCapture);
@@ -6108,6 +6206,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			}
 			else
 			{
+				Tray__SetProblem(L"recording did not start");
 				CamStudio_ShowMessage(Text, L"Cannot Start Recording", MB_ICONWARNING);
 			}
 			ScreenCapture_Stop(&gCapture);
@@ -6347,6 +6446,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	UNREFERENCED_PARAMETER(UpdateTimer);
 #endif
 	gRecording = TRUE;
+	Tray__ClearProblem();
 	StartDiskGuard(OutputDirectory);
 	if (StartupFreeKnown)
 	{
@@ -6374,6 +6474,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 	}
 	UpdateTrayIcon(GetCurrentTrayIcon());
 	UpdateRecordingTrayTitle();
+	Tray__StartClock();
 	gRecordingState = SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	AppendStopTrace(L"recording.started");
@@ -6397,6 +6498,7 @@ static void StopRecording(void)
 	// Remove the HUD before any stop work so it is gone before the last frames
 	// and cannot outlive the recording.
 	Hud_Close();
+	Tray__StopClock();
 	gRecordingMonitor = NULL;
 
 	// The summary and manifest report the wall-clock window as well as the
@@ -6593,6 +6695,7 @@ static void StopRecording(void)
 		if (EncoderTimedOut)
 		{
 			NoteRecordingProblem();
+			Tray__SetProblem(L"recording ended early");
 			if (!gCliOneShot)
 			{
 				WCHAR Text[1024];
@@ -6637,6 +6740,7 @@ static void StopRecording(void)
 			if (InterlockedCompareExchange(&gRecordingEncoderStalled, 0, 0) != 0)
 			{
 				NoteRecordingProblem();
+				Tray__SetProblem(L"recording ended early");
 				if (!gCliOneShot)
 				{
 					WCHAR Text[1024];
@@ -6651,6 +6755,7 @@ static void StopRecording(void)
 			else if (WriteFailed)
 			{
 				NoteRecordingProblem();
+				Tray__SetProblem(L"recording ended early");
 				WCHAR Text[1024];
 				StrFormat(Text,
 					L"The recording stopped early because the file could not be written. "
@@ -6664,6 +6769,7 @@ static void StopRecording(void)
 		else if (WriteFailed)
 		{
 			NoteRecordingProblem();
+			Tray__SetProblem(L"recording ended early");
 			WCHAR Text[1024];
 			StrFormat(Text,
 				L"The recording was stopped because the file could not be written. "
@@ -6681,6 +6787,7 @@ static void StopRecording(void)
 		else if (!Finalized)
 		{
 			NoteRecordingProblem();
+			Tray__SetProblem(L"recording ended early");
 			WCHAR Text[1024];
 			StrFormat(Text,
 				L"The recording could not be finished, so the unfinished file has been kept:\n\n%ls\n\n"
@@ -6740,7 +6847,7 @@ static void StopRecording(void)
 	SetWindowLongW(gWindow, GWL_EXSTYLE, 0);
 
 	UpdateTrayIcon(GetCurrentTrayIcon());
-	UpdateTrayTitle(CAMSTUDIO_TITLE);
+	UpdateRecordingTrayTitle();
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	DeleteStopTrace();
 #endif
@@ -7094,6 +7201,7 @@ static void CaptureRegion(void)
 	}
 	else
 	{
+		Tray__SetProblem(L"recording did not start");
 		CaptureRegionRelease();
 	}
 }
@@ -8485,6 +8593,11 @@ static void Preflight__StartPosted(BOOL Test)
 	}
 	gRecordingStarted = FALSE;
 
+	if (!gRecording)
+	{
+		Tray__SetProblem(L"recording did not start");
+	}
+
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	{
 		WCHAR Trace[96];
@@ -9100,6 +9213,14 @@ static void ExecuteCaptureHotkey(DWORD Hotkey)
 		CaptureRegionInit();
 	}
 	gRecordingStarted = FALSE;
+
+	// A window or monitor start that returned with no recording failed before
+	// the encoder ran. A region overlay that opened successfully is not a
+	// failure yet; CaptureRegion reports its own start result later.
+	if (!gRecording && (Hotkey != HOT_RECORD_REGION || gRectContext == NULL))
+	{
+		Tray__SetProblem(L"recording did not start");
+	}
 }
 
 static void CancelDelayedCapture(void)
@@ -9110,7 +9231,7 @@ static void CancelDelayedCapture(void)
 		gStartDelayRemaining = 0;
 		KillTimer(gWindow, CAMSTUDIO_START_DELAY_TIMER);
 		HideStartDelayOverlay();
-		UpdateTrayTitle(CAMSTUDIO_TITLE);
+		UpdateRecordingTrayTitle();
 	}
 }
 
@@ -9553,6 +9674,14 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			else if (WParam == CAMSTUDIO_DISK_GUARD_TIMER)
 			{
 				CheckDiskGuard();
+				return 0;
+			}
+			else if (WParam == CAMSTUDIO_TRAY_HEALTH_TIMER)
+			{
+				if (!gRecordingPaused)
+				{
+					Tray__RefreshStatus();
+				}
 				return 0;
 			}
 			else if (WParam == CAMSTUDIO_VIDEO_UPDATE_TIMER)
