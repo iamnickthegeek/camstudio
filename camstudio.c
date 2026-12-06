@@ -422,6 +422,7 @@ static HWND gPreflightTargetWindow;
 static AudioCapture gPreflightAudio;
 static AudioCapture gPreflightMicAudio;
 static BOOL gPreflightAudioFailed;
+static BOOL gPreflightUsingApplicationLocal;
 static BOOL gPreflightMicFailed;
 static float gPreflightSystemLevel;
 static float gPreflightMicLevel;
@@ -2795,6 +2796,7 @@ static void Recording__BuildSummaryText(const RecordingResult* Result, BOOL Mani
 	WCHAR Fps[32] = L"unknown";
 	WCHAR Size[64] = L"unknown";
 	WCHAR AudioDetail[128] = L"";
+	WCHAR AudioNote[160] = L"";
 	WCHAR ProfileSuffix[32] = L"";
 	WCHAR ManifestLine[512];
 
@@ -2836,6 +2838,13 @@ static void Recording__BuildSummaryText(const RecordingResult* Result, BOOL Mani
 		}
 	}
 
+	if (Result->HaveAudio && Result->SystemAudio &&
+		gConfig.ApplicationLocalAudio && Result->CaptureMode == HOT_RECORD_WINDOW &&
+		gRecordingSystemAudioPeak <= PREFLIGHT_SIGNAL_LEVEL)
+	{
+		StrCpyW(AudioNote, L"\nNo app audio - for calls, turn Local Audio off.");
+	}
+
 	if (ManifestWritten)
 	{
 		_snwprintf(ManifestLine, _countof(ManifestLine), L"Manifest: %ls", PathFindFileNameW(Result->ManifestPath));
@@ -2851,7 +2860,7 @@ static void Recording__BuildSummaryText(const RecordingResult* Result, BOOL Mani
 		L"Resolution: %ux%u\n"
 		L"Frame rate: %ls\n"
 		L"Codec: %ls%ls\n"
-		L"Audio: %ls%ls\n"
+		L"Audio: %ls%ls%ls\n"
 		L"Dropped frames: %llu\n"
 		L"Dropped audio: %llu\n"
 		L"Size: %ls\n\n"
@@ -2861,7 +2870,7 @@ static void Recording__BuildSummaryText(const RecordingResult* Result, BOOL Mani
 		Result->Width, Result->Height,
 		Fps,
 		Recording__VideoCodecName(Result->VideoCodec), ProfileSuffix,
-		AudioSources, AudioDetail,
+		AudioSources, AudioDetail, AudioNote,
 		(unsigned long long)Result->DroppedFrames,
 		(unsigned long long)Result->DroppedAudio,
 		Size,
@@ -7902,6 +7911,7 @@ static void Preflight__OpenAudio(HWND Window)
 	Preflight__StopAudio();
 	gPreflightAudioFailed = FALSE;
 	gPreflightMicFailed = FALSE;
+	gPreflightUsingApplicationLocal = FALSE;
 	gPreflightSystemLevel = 0.0f;
 	gPreflightMicLevel = 0.0f;
 	UINT64 Now = NowQpc();
@@ -7935,6 +7945,10 @@ static void Preflight__OpenAudio(HWND Window)
 				gPreflightAudioFailed = TRUE;
 				ZeroMemory(&gPreflightAudio, sizeof(gPreflightAudio));
 			}
+		}
+		else if (ApplicationWindow != NULL)
+		{
+			gPreflightUsingApplicationLocal = TRUE;
 		}
 	}
 
@@ -8015,6 +8029,11 @@ static void Preflight__UpdateAudio(HWND Window)
 	WCHAR Text[160];
 	Preflight__FormatAudioStatus(Text, _countof(Text), gConfig.CaptureAudio, gPreflightAudioFailed,
 		gPreflightSystemLevel, gPreflightSystemLastSignal, FALSE);
+	if (gPreflightUsingApplicationLocal &&
+		ElapsedMsSince(gPreflightSystemLastSignal) >= PREFLIGHT_SILENCE_MS)
+	{
+		StrCpyW(Text, L"No app audio - try Local Audio off");
+	}
 	Preflight__SetControlText(Window, ID_PREFLIGHT_SYS_STATUS, Text);
 	Preflight__FormatAudioStatus(Text, _countof(Text), gConfig.CaptureMicrophone, gPreflightMicFailed,
 		gPreflightMicLevel, gPreflightMicLastSignal, TRUE);
@@ -8671,6 +8690,10 @@ static void Preflight_TestFinished(void)
 		float Db = 20.0f * log10f(gRecordingSystemAudioPeak);
 		if (Db < -60.0f) Db = -60.0f;
 		_snwprintf_s(System, _countof(System), _TRUNCATE, L"System audio: signal detected (%.0f dBFS)", Db);
+	}
+	else if (gConfig.ApplicationLocalAudio && gRecordingSession.CaptureMode == HOT_RECORD_WINDOW)
+	{
+		StrCpyW(System, L"System audio: silent (calls need Local Audio off)");
 	}
 	else
 	{

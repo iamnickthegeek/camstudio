@@ -321,6 +321,160 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 	return 0;
 }
 
+static bool AudioCapture__StartEndpointLoopback(AudioCapture* Capture)
+{
+	IMMDeviceEnumerator* Enumerator = NULL;
+	IMMDevice* Device = NULL;
+	IAudioClient* PlayClient = NULL;
+	IAudioClient* RecordClient = NULL;
+	IAudioCaptureClient* CaptureClient = NULL;
+	WAVEFORMATEX* Format = NULL;
+	bool PlayStarted = false;
+	bool Result = false;
+
+	HRESULT Hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void**)&Enumerator);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	Hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(Enumerator, eRender, eConsole, &Device);
+	if (FAILED(Hr))
+	{
+		// no playback device found
+		goto done;
+	}
+
+	// setup playback for silence, otherwise loopback recording does not provide any data if nothing is playing
+	Hr = IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&PlayClient);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+	{
+		WAVEFORMATEX* PlayFormat = NULL;
+		Hr = IAudioClient_GetMixFormat(PlayClient, &PlayFormat);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+
+		Hr = IAudioClient_Initialize(PlayClient, AUDCLNT_SHAREMODE_SHARED, 0, MF_UNITS_PER_SECOND, 0, PlayFormat, NULL);
+		if (FAILED(Hr))
+		{
+			CoTaskMemFree(PlayFormat);
+			goto done;
+		}
+
+		IAudioRenderClient* Render = NULL;
+		Hr = IAudioClient_GetService(PlayClient, &IID_IAudioRenderClient, (void**)&Render);
+		if (FAILED(Hr))
+		{
+			CoTaskMemFree(PlayFormat);
+			goto done;
+		}
+
+		BYTE* Buffer = NULL;
+		Hr = IAudioRenderClient_GetBuffer(Render, PlayFormat->nSamplesPerSec, &Buffer);
+		if (SUCCEEDED(Hr))
+		{
+			Hr = IAudioRenderClient_ReleaseBuffer(Render, PlayFormat->nSamplesPerSec, AUDCLNT_BUFFERFLAGS_SILENT);
+		}
+		IAudioRenderClient_Release(Render);
+		CoTaskMemFree(PlayFormat);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+
+		Hr = IAudioClient_Start(PlayClient);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+		PlayStarted = true;
+	}
+
+	// loopback recording
+	Hr = IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&RecordClient);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	Hr = IAudioClient_GetMixFormat(RecordClient, &Format);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	REFERENCE_TIME DefaultPeriod = 0;
+	REFERENCE_TIME MinimumPeriod = 0;
+	Hr = IAudioClient_GetDevicePeriod(RecordClient, &DefaultPeriod, &MinimumPeriod);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+	Hr = IAudioClient_Initialize(RecordClient, AUDCLNT_SHAREMODE_SHARED, Flags, DefaultPeriod, 0, Format, NULL);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	Hr = IAudioClient_GetService(RecordClient, &IID_IAudioCaptureClient, (void**)&CaptureClient);
+	if (FAILED(Hr) || CaptureClient == NULL)
+	{
+		goto done;
+	}
+
+	Capture->PlayClient = PlayClient;
+	PlayClient = NULL;
+	Capture->RecordClient = RecordClient;
+	RecordClient = NULL;
+	Capture->CaptureClient = CaptureClient;
+	CaptureClient = NULL;
+	Capture->Format = Format;
+	Format = NULL;
+
+	Capture->StartPos = 0;
+	Capture->UseDeviceTimestamp = true;
+	Capture->CheckDeviceTimestamp = true;
+	Result = true;
+
+done:
+	if (PlayStarted && PlayClient)
+	{
+		IAudioClient_Stop(PlayClient);
+	}
+	if (CaptureClient)
+	{
+		IAudioCaptureClient_Release(CaptureClient);
+	}
+	if (Format)
+	{
+		CoTaskMemFree(Format);
+	}
+	if (RecordClient)
+	{
+		IAudioClient_Release(RecordClient);
+	}
+	if (PlayClient)
+	{
+		IAudioClient_Release(PlayClient);
+	}
+	if (Device)
+	{
+		IMMDevice_Release(Device);
+	}
+	if (Enumerator)
+	{
+		IMMDeviceEnumerator_Release(Enumerator);
+	}
+	return Result;
+}
+
 bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 {
 	bool Result = false;
@@ -329,7 +483,7 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 	{
 		DWORD ProcessId;
 		DWORD ThreadId = GetWindowThreadProcessId(ApplicationWindow, &ProcessId);
-		if (!ThreadId)
+		if (!ThreadId || ProcessId == 0)
 		{
 			return false;
 		}
@@ -354,8 +508,9 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 		};
 		atomic_init(&ActivateCompletion.ReadyFlag, 0);
 
-		IActivateAudioInterfaceAsyncOperation* AsyncOperation;
-		if (FAILED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &Params, &ActivateCompletion.Handler, &AsyncOperation)))
+		IActivateAudioInterfaceAsyncOperation* AsyncOperation = NULL;
+		HRESULT AsyncResult = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &Params, &ActivateCompletion.Handler, &AsyncOperation);
+		if (FAILED(AsyncResult) || AsyncOperation == NULL)
 		{
 			return false;
 		}
@@ -366,114 +521,82 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 			WaitOnAddress((PVOID)&ActivateCompletion.ReadyFlag, &ReadyFlag, sizeof(ReadyFlag), INFINITE);
 		}
 
-		HRESULT ActivateResult;
-		IUnknown* ActivateUnknown;
-		if (SUCCEEDED(IActivateAudioInterfaceAsyncOperation_GetActivateResult(AsyncOperation, &ActivateResult, &ActivateUnknown)) && SUCCEEDED(ActivateResult))
+		HRESULT ActivateResult = E_FAIL;
+		IUnknown* ActivateUnknown = NULL;
+		HRESULT GetResult = IActivateAudioInterfaceAsyncOperation_GetActivateResult(AsyncOperation, &ActivateResult, &ActivateUnknown);
+		IActivateAudioInterfaceAsyncOperation_Release(AsyncOperation);
+		if (FAILED(GetResult) || FAILED(ActivateResult) || ActivateUnknown == NULL)
 		{
-			IAudioClient* Client;
-			HR(IUnknown_QueryInterface(ActivateUnknown, &IID_IAudioClient, &Client));
-			IUnknown_Release(ActivateUnknown);
-			
-			// Get the mic's native format first
-			WAVEFORMATEX* NativeFormat;
-			HR(IAudioClient_GetMixFormat(Client, &NativeFormat));
-
-			// Override to match system audio format (float32, 48kHz, stereo)
-			WAVEFORMATEXTENSIBLE* FormatEx = CoTaskMemAlloc(sizeof(*FormatEx));
-			Assert(FormatEx);
-
-			FormatEx->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-			FormatEx->Format.nChannels = 2;  // Force stereo to match system
-			FormatEx->Format.wBitsPerSample = 32;  // Force float32
-			FormatEx->Format.nSamplesPerSec = 48000;  // Force 48kHz
-			FormatEx->Format.nBlockAlign = (FormatEx->Format.nChannels * FormatEx->Format.wBitsPerSample) / 8;
-			FormatEx->Format.nAvgBytesPerSec = FormatEx->Format.nSamplesPerSec * FormatEx->Format.nBlockAlign;
-			FormatEx->Format.cbSize = sizeof(*FormatEx) - sizeof(FormatEx->Format);
-			FormatEx->Samples.wValidBitsPerSample = FormatEx->Format.wBitsPerSample;
-			FormatEx->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-			FormatEx->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-
-			CoTaskMemFree(NativeFormat);
-
-			DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-			HR(IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, Flags, MF_UNITS_PER_SECOND, 0, &FormatEx->Format, NULL));
-			HR(IAudioClient_GetService(Client, &IID_IAudioCaptureClient, (void**)&Capture->CaptureClient));
-
-			Capture->PlayClient = NULL;
-			Capture->RecordClient = Client;
-			Capture->Format = &FormatEx->Format;
-
-			Capture->StartPos = 0;
-			Capture->UseDeviceTimestamp = true;
-			Capture->CheckDeviceTimestamp = false;
-
-			Result = true;
-
-			IActivateAudioInterfaceAsyncOperation_Release(AsyncOperation);
-		}
-	}
-	else
-	{
-		IMMDeviceEnumerator* Enumerator;
-		HR(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void**)&Enumerator));
-
-		IMMDevice* Device;
-		if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(Enumerator, eRender, eConsole, &Device)))
-		{
-			// no playback device found
-			IMMDeviceEnumerator_Release(Enumerator);
+			if (ActivateUnknown)
+			{
+				IUnknown_Release(ActivateUnknown);
+			}
 			return false;
 		}
 
-		// setup playback for slience, otherwise loopback recording does not provide any data if nothing is playing
+		IAudioClient* Client = NULL;
+		HRESULT QueryResult = IUnknown_QueryInterface(ActivateUnknown, &IID_IAudioClient, (void**)&Client);
+		IUnknown_Release(ActivateUnknown);
+		if (FAILED(QueryResult) || Client == NULL)
 		{
-			IAudioClient* Client;
-			HR(IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&Client));
-
-			WAVEFORMATEX* Format;
-			HR(IAudioClient_GetMixFormat(Client, &Format));
-			HR(IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, 0, MF_UNITS_PER_SECOND, 0, Format, NULL));
-
-			IAudioRenderClient* Render;
-			HR(IAudioClient_GetService(Client, &IID_IAudioRenderClient, &Render));
-
-			BYTE* Buffer;
-			HR(IAudioRenderClient_GetBuffer(Render, Format->nSamplesPerSec, &Buffer));
-			HR(IAudioRenderClient_ReleaseBuffer(Render, Format->nSamplesPerSec, AUDCLNT_BUFFERFLAGS_SILENT));
-			IAudioRenderClient_Release(Render);
-			CoTaskMemFree(Format);
-
-			HR(IAudioClient_Start(Client));
-			Capture->PlayClient = Client;
+			return false;
 		}
 
-		// loopback recording
+		// The process-loopback device does not implement GetMixFormat
+		// (E_NOTIMPL), and its result was never used: the format below is
+		// forced. Do not call it.
+
+		// Force float32, 48 kHz, stereo to match system audio.
+		WAVEFORMATEXTENSIBLE* FormatEx = CoTaskMemAlloc(sizeof(*FormatEx));
+		if (FormatEx == NULL)
 		{
-			IAudioClient* Client;
-			HR(IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&Client));
-
-			WAVEFORMATEX* Format;
-			HR(IAudioClient_GetMixFormat(Client, &Format));
-
-			REFERENCE_TIME DefaultPeriod, MinimumPeriod;
-			HR(IAudioClient_GetDevicePeriod(Client, &DefaultPeriod, &MinimumPeriod));
-
-			DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-			HR(IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, Flags, DefaultPeriod, 0, Format, NULL));
-			HR(IAudioClient_GetService(Client, &IID_IAudioCaptureClient, (void**)&Capture->CaptureClient));
-
-			Capture->RecordClient = Client;
-			Capture->Format = Format;
-
-			Capture->StartPos = 0;
-			Capture->UseDeviceTimestamp = true;
-			Capture->CheckDeviceTimestamp = true;
+			IAudioClient_Release(Client);
+			return false;
 		}
+
+		FormatEx->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+		FormatEx->Format.nChannels = 2;  // Force stereo to match system
+		FormatEx->Format.wBitsPerSample = 32;  // Force float32
+		FormatEx->Format.nSamplesPerSec = 48000;  // Force 48kHz
+		FormatEx->Format.nBlockAlign = (FormatEx->Format.nChannels * FormatEx->Format.wBitsPerSample) / 8;
+		FormatEx->Format.nAvgBytesPerSec = FormatEx->Format.nSamplesPerSec * FormatEx->Format.nBlockAlign;
+		FormatEx->Format.cbSize = sizeof(*FormatEx) - sizeof(FormatEx->Format);
+		FormatEx->Samples.wValidBitsPerSample = FormatEx->Format.wBitsPerSample;
+		FormatEx->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+		FormatEx->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+		DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+		HRESULT InitResult = IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, Flags, MF_UNITS_PER_SECOND, 0, &FormatEx->Format, NULL);
+		if (FAILED(InitResult))
+		{
+			CoTaskMemFree(FormatEx);
+			IAudioClient_Release(Client);
+			return false;
+		}
+
+		IAudioCaptureClient* CaptureClient = NULL;
+		HRESULT ServiceResult = IAudioClient_GetService(Client, &IID_IAudioCaptureClient, (void**)&CaptureClient);
+		if (FAILED(ServiceResult) || CaptureClient == NULL)
+		{
+			CoTaskMemFree(FormatEx);
+			IAudioClient_Release(Client);
+			return false;
+		}
+
+		Capture->PlayClient = NULL;
+		Capture->RecordClient = Client;
+		Capture->CaptureClient = CaptureClient;
+		Capture->Format = &FormatEx->Format;
+
+		Capture->StartPos = 0;
+		Capture->UseDeviceTimestamp = true;
+		Capture->CheckDeviceTimestamp = false;
 
 		Result = true;
-
-		IMMDevice_Release(Device);
-		IMMDeviceEnumerator_Release(Enumerator);
+	}
+	else
+	{
+		Result = AudioCapture__StartEndpointLoopback(Capture);
 	}
 
 	if (Result)

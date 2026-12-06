@@ -80,6 +80,15 @@ Known issue: combined microphone plus system audio is much better than in earlie
 builds, but some hardware combinations can still produce mild single-track
 crackle.
 
+## Known Issues
+
+- **Teams, Zoom and Discord call audio:** Windows does not expose call audio to
+  application-local capture. With **Local Audio (no calls)** enabled, a window
+  recording of a Teams/Zoom/Discord call will have a silent audio track even
+  though the call is audible. Turn that option off for call recordings;
+  CamStudio then records system audio. Monitor and region capture already use
+  system audio. This is a Windows limitation, not a headset or permission issue.
+
 ## System Requirements
 
 - Windows 10 version 1903 or newer, or Windows 11

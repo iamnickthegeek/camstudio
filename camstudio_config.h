@@ -2623,7 +2623,7 @@ BOOL Config_ShowDialog(Config* C)
 				.Items = (Config__DialogItem[])
 				{
 					{ "Capture Au&dio",           ID_AUDIO_CAPTURE,           ITEM_CHECKBOX     },
-					{ "Applicatio&n Local Audio", ID_AUDIO_APPLICATION_LOCAL, ITEM_CHECKBOX     },
+					{ "&Local Audio (no calls)",  ID_AUDIO_APPLICATION_LOCAL, ITEM_CHECKBOX     },
 					{ "Codec",                    ID_AUDIO_CODEC,             ITEM_COMBOBOX, 60 },
 					{ "Channels",                 ID_AUDIO_CHANNELS,          ITEM_COMBOBOX, 60 },
 					{ "Samplerate",               ID_AUDIO_SAMPLERATE,        ITEM_COMBOBOX, 60 },
