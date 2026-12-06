@@ -499,12 +499,17 @@ static HWND gWindow;
 static Config gConfig;
 static AudioCapture gAudio;
 static AudioCapture gMicAudio;
+// Opt-in Application Local Audio fallback. The endpoint stream runs beside the
+// process stream; the encoder uses it only while the process stream is silent.
+static AudioCapture gFallbackAudio;
+static BOOL gUsingFallbackAudio;
+static DWORD gFallbackLastProcessSignal;
 static ScreenCapture gCapture;
 static Encoder gEncoder;
 
 static BOOL HasActiveAudioCapture(void)
 {
-	return gAudio.RecordClient || gMicAudio.RecordClient;
+	return gAudio.RecordClient || gMicAudio.RecordClient || gFallbackAudio.RecordClient;
 }
 
 static DWORD GetAudioBufferPressurePercent(void)
@@ -522,6 +527,12 @@ static DWORD GetAudioBufferPressurePercent(void)
 	{
 		MaxBuffered = max(MaxBuffered, AudioCapture_GetBufferedBytes(&gMicAudio));
 		MaxCapacity = max(MaxCapacity, gMicAudio.BufferSize);
+	}
+
+	if (gFallbackAudio.RecordClient && gFallbackAudio.BufferSize != 0)
+	{
+		MaxBuffered = max(MaxBuffered, AudioCapture_GetBufferedBytes(&gFallbackAudio));
+		MaxCapacity = max(MaxCapacity, gFallbackAudio.BufferSize);
 	}
 
 	if (MaxCapacity == 0)
@@ -1315,6 +1326,14 @@ static void DrainCapturedAudio(void)
 			AudioCapture_ReleaseData(&gMicAudio, &Data);
 		}
 	}
+
+	if (gFallbackAudio.RecordClient)
+	{
+		while (AudioCapture_GetData(&gFallbackAudio, &Data, gEncoder.StartTime))
+		{
+			AudioCapture_ReleaseData(&gFallbackAudio, &Data);
+		}
+	}
 }
 
 static BOOL EnsureAudioMixBuffer(UINT32 Size)
@@ -1397,6 +1416,7 @@ PendingAudio;
 
 static PendingAudio gPendingSystemAudio;
 static PendingAudio gPendingMicAudio;
+static PendingAudio gPendingFallbackAudio;
 
 static void PendingAudio_Release(PendingAudio* Pending)
 {
@@ -1407,10 +1427,38 @@ static void PendingAudio_Release(PendingAudio* Pending)
 	}
 }
 
+static float PendingAudio_Peak(const PendingAudio* Pending)
+{
+	if (!Pending->Valid || Pending->Capture == NULL || Pending->Capture->Format == NULL)
+	{
+		return 0.0f;
+	}
+
+	const WAVEFORMATEX* Format = Pending->Capture->Format;
+	UINT32 Channels = Format->nChannels;
+	UINT32 BytesPerSample = Format->wBitsPerSample / 8;
+	float Peak = 0.0f;
+	for (UINT32 Frame = 0; Frame < Pending->FrameCount; Frame++)
+	{
+		const BYTE* Sample = Pending->Samples + (SIZE_T)Frame * Format->nBlockAlign;
+		for (UINT32 Channel = 0; Channel < Channels; Channel++)
+		{
+			float Value = AudioCapture__SamplePeak(Format, Sample);
+			if (Value > Peak)
+			{
+				Peak = Value;
+			}
+			Sample += BytesPerSample;
+		}
+	}
+	return Peak;
+}
+
 static void ResetPendingCapturedAudio(void)
 {
 	PendingAudio_Release(&gPendingSystemAudio);
 	PendingAudio_Release(&gPendingMicAudio);
+	PendingAudio_Release(&gPendingFallbackAudio);
 }
 
 static void PendingAudio_Advance(PendingAudio* Pending, UINT32 Frames)
@@ -1542,16 +1590,19 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 		return;
 	}
 
-	BOOL HaveSystem = gAudio.RecordClient != NULL;
+	BOOL HaveProcess = gAudio.RecordClient != NULL;
+	BOOL HaveFallback = gFallbackAudio.RecordClient != NULL;
+	BOOL HaveSystem = HaveProcess || HaveFallback;
+	const WAVEFORMATEX* SystemFormat = HaveProcess ? gAudio.Format : (HaveFallback ? gFallbackAudio.Format : NULL);
 	BOOL HaveMic = gMicAudio.RecordClient != NULL;
 	BOOL CanMixMic = HaveMic
 		&& HaveSystem
-		&& gAudio.Format
+		&& SystemFormat
 		&& gMicAudio.Format
-		&& gAudio.Format->nSamplesPerSec == gMicAudio.Format->nSamplesPerSec
-		&& gAudio.Format->nBlockAlign == gMicAudio.Format->nBlockAlign
-		&& gAudio.Format->nChannels == gMicAudio.Format->nChannels
-		&& gAudio.Format->wBitsPerSample == gMicAudio.Format->wBitsPerSample;
+		&& SystemFormat->nSamplesPerSec == gMicAudio.Format->nSamplesPerSec
+		&& SystemFormat->nBlockAlign == gMicAudio.Format->nBlockAlign
+		&& SystemFormat->nChannels == gMicAudio.Format->nChannels
+		&& SystemFormat->wBitsPerSample == gMicAudio.Format->wBitsPerSample;
 
 	if (HaveSystem && HaveMic && !CanMixMic)
 	{
@@ -1590,7 +1641,76 @@ static void EncodeCapturedAudio(BOOL DrainAll, UINT64 DeadlineQpc)
 			break;
 		}
 
-		BOOL HaveSystemData = HaveSystem ? PendingAudio_Load(System, &gAudio) : FALSE;
+		BOOL HaveProcessData = HaveProcess ? PendingAudio_Load(&gPendingSystemAudio, &gAudio) : FALSE;
+		BOOL HaveFallbackData = HaveFallback ? PendingAudio_Load(&gPendingFallbackAudio, &gFallbackAudio) : FALSE;
+		BOOL HaveSystemData = FALSE;
+
+		if (HaveFallback)
+		{
+			DWORD Now = GetTickCount();
+			float ProcessPeak = HaveProcessData ? PendingAudio_Peak(&gPendingSystemAudio) : 0.0f;
+			float FallbackPeak = HaveFallbackData ? PendingAudio_Peak(&gPendingFallbackAudio) : 0.0f;
+
+			if (ProcessPeak > PREFLIGHT_SIGNAL_LEVEL)
+			{
+				gFallbackLastProcessSignal = Now;
+			}
+
+			if (!gUsingFallbackAudio)
+			{
+				if (Now - gFallbackLastProcessSignal > 500 &&
+					FallbackPeak > PREFLIGHT_SIGNAL_LEVEL)
+				{
+					gUsingFallbackAudio = TRUE;
+				}
+			}
+			else if (ProcessPeak > PREFLIGHT_SIGNAL_LEVEL)
+			{
+				gUsingFallbackAudio = FALSE;
+			}
+
+			if (!HaveProcessData && !HaveFallbackData)
+			{
+				break;
+			}
+
+			BOOL UseFallback = gUsingFallbackAudio;
+			if (UseFallback && !HaveFallbackData && HaveProcessData)
+			{
+				UseFallback = FALSE;
+			}
+			else if (!UseFallback && !HaveProcessData && HaveFallbackData)
+			{
+				UseFallback = TRUE;
+			}
+
+			if (UseFallback)
+			{
+				if (HaveProcessData)
+				{
+					PendingAudio_Release(&gPendingSystemAudio);
+					HaveProcessData = FALSE;
+				}
+				System = &gPendingFallbackAudio;
+				HaveSystemData = HaveFallbackData;
+			}
+			else
+			{
+				if (HaveFallbackData)
+				{
+					PendingAudio_Release(&gPendingFallbackAudio);
+					HaveFallbackData = FALSE;
+				}
+				System = &gPendingSystemAudio;
+				HaveSystemData = HaveProcessData;
+			}
+		}
+		else
+		{
+			System = &gPendingSystemAudio;
+			HaveSystemData = HaveProcess ? PendingAudio_Load(System, &gAudio) : FALSE;
+		}
+
 		BOOL HaveMicData = HaveMic ? PendingAudio_Load(Mic, &gMicAudio) : FALSE;
 		if (!HaveSystemData && !HaveMicData)
 		{
@@ -5700,6 +5820,18 @@ static void Hud__UpdateAudio(HWND Window)
 	{
 		Mic = Hud__ReadPeak(&gMicAudio, gRecordingSession.Microphone, &gRecordingMicAudioPeak);
 		System = Hud__ReadPeak(&gAudio, gRecordingSession.SystemAudio, &gRecordingSystemAudioPeak);
+		if (gFallbackAudio.RecordClient)
+		{
+			float Fallback = Hud__ReadPeak(&gFallbackAudio, gRecordingSession.SystemAudio, &gRecordingSystemAudioPeak);
+			if (Fallback > System)
+			{
+				System = Fallback;
+			}
+			if (Fallback >= 0.0f)
+			{
+				SystemOff = FALSE;
+			}
+		}
 		MicOff = Mic < 0.0f;
 		SystemOff = System < 0.0f;
 	}
@@ -6302,11 +6434,16 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		return;
 	}
 	BOOL StartedSystemAudio = FALSE;
+	BOOL StartedFallbackAudio = FALSE;
+	BOOL UsingApplicationLocal = FALSE;
 	BOOL StartedMicrophone = FALSE;
 	BOOL AnyAudioRequested = gConfig.CaptureAudio || gConfig.CaptureMicrophone;
 	BOOL AnyAudioStarted = FALSE;
 	ZeroMemory(&gAudio, sizeof(gAudio));
 	ZeroMemory(&gMicAudio, sizeof(gMicAudio));
+	ZeroMemory(&gFallbackAudio, sizeof(gFallbackAudio));
+	gUsingFallbackAudio = FALSE;
+	gFallbackLastProcessSignal = GetTickCount();
 
 	if (AnyAudioRequested)
 	{
@@ -6314,6 +6451,7 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		if (gConfig.CaptureAudio)
 		{
 			HWND ApplicationWindow = gConfig.ApplicationLocalAudio && AudioCapture_CanCaptureApplicationLocal() ? Window : NULL;
+			UsingApplicationLocal = ApplicationWindow != NULL;
 			if (!AudioCapture_Start(&gAudio, ApplicationWindow))
 			{
 				Hud_Close();
@@ -6325,6 +6463,18 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 			StartedSystemAudio = TRUE;
 			AnyAudioStarted = TRUE;
 			EncConfig.AudioFormat = gAudio.Format;
+
+			if (UsingApplicationLocal && gConfig.ApplicationLocalAudioFallback)
+			{
+				// The process stream cannot see Communications-category audio
+				// (Teams/Zoom calls). Run endpoint loopback beside it, in the
+				// same format, and let the encoder switch when the target is
+				// silent. Off by default; no effect unless the user opts in.
+				if (AudioCapture_StartEndpoint(&gFallbackAudio, gAudio.Format))
+				{
+					StartedFallbackAudio = TRUE;
+				}
+			}
 		}
 
 		if (gConfig.CaptureMicrophone)
@@ -6364,6 +6514,11 @@ static void StartRecording(ID3D11Device* Device, HWND Window)
 		gRecordingTempPath[0] = 0;
 		if (AnyAudioStarted)
 		{
+			if (StartedFallbackAudio)
+			{
+				AudioCapture_Stop(&gFallbackAudio);
+				ZeroMemory(&gFallbackAudio, sizeof(gFallbackAudio));
+			}
 			if (StartedMicrophone)
 			{
 				AudioCapture_Stop(&gMicAudio);
@@ -6589,6 +6744,10 @@ static void StopRecording(void)
 			{
 				AudioCapture_Flush(&gMicAudio);
 			}
+			if (gFallbackAudio.RecordClient)
+			{
+				AudioCapture_Flush(&gFallbackAudio);
+			}
 			if (WasPaused)
 			{
 				DrainCapturedAudio();
@@ -6622,6 +6781,10 @@ static void StopRecording(void)
 	// summary and manifest; the clients are still alive here.
 	gRecordingSystemAudioOverflow = gAudio.RecordClient
 		? atomic_load_explicit(&gAudio.OverflowCount, memory_order_relaxed) : 0;
+	if (gFallbackAudio.RecordClient)
+	{
+		gRecordingSystemAudioOverflow += atomic_load_explicit(&gFallbackAudio.OverflowCount, memory_order_relaxed);
+	}
 	gRecordingMicAudioOverflow = gMicAudio.RecordClient
 		? atomic_load_explicit(&gMicAudio.OverflowCount, memory_order_relaxed) : 0;
 	// The pre-flight test reports whether the source was actually moving. Read
@@ -6644,11 +6807,24 @@ static void StopRecording(void)
 			gRecordingMicAudioPeak = Peak;
 		}
 	}
+	if (gFallbackAudio.RecordClient)
+	{
+		float Peak = AudioCapture_GetPeakLevel(&gFallbackAudio);
+		if (Peak > gRecordingSystemAudioPeak)
+		{
+			gRecordingSystemAudioPeak = Peak;
+		}
+	}
 	// Only tear down the audio clients if we actually own them. A timed-out
 	// acquire means the audio thread is still inside them; touching them then
 	// would be a use-after-free, so the recording is abandoned instead.
 	if (AudioLockHeld && HasActiveAudioCapture())
 	{
+		if (gFallbackAudio.RecordClient)
+		{
+			AudioCapture_Stop(&gFallbackAudio);
+			ZeroMemory(&gFallbackAudio, sizeof(gFallbackAudio));
+		}
 		if (gMicAudio.RecordClient)
 		{
 			AudioCapture_Stop(&gMicAudio);
@@ -11094,6 +11270,7 @@ void WinMainCRTStartup()
 	Encoder_Init(&gEncoder);
 
 	ZeroMemory(&gMicAudio, sizeof(gMicAudio));
+	ZeroMemory(&gFallbackAudio, sizeof(gFallbackAudio));
 
 	QueryPerformanceFrequency(&gTickFreq);
 	InitializeCriticalSection(&gAudioEncodeLock);

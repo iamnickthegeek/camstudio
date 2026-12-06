@@ -88,6 +88,11 @@ crackle.
   though the call is audible. Turn that option off for call recordings;
   CamStudio then records system audio. Monitor and region capture already use
   system audio. This is a Windows limitation, not a headset or permission issue.
+- **Optional call-audio fallback:** with **Local Audio (no calls)** on, enable
+  **System audio fallback** to run endpoint loopback beside the app stream. If
+  the app stream is silent, CamStudio records the output device instead, which
+  includes Teams/Zoom/Discord call audio. The fallback records all sound on that
+  output device while it is active, so leave it off when app-only audio matters.
 
 ## System Requirements
 

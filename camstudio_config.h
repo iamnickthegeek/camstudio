@@ -67,6 +67,7 @@ typedef struct
 	// audio
 	BOOL CaptureAudio;
 	BOOL ApplicationLocalAudio;
+	BOOL ApplicationLocalAudioFallback;
 	DWORD AudioCodec;
 	DWORD AudioChannels;
 	DWORD AudioSamplerate;
@@ -159,6 +160,7 @@ static void Config_ShowDonateDialog(HWND Parent);
 
 #define ID_AUDIO_CAPTURE           300
 #define ID_AUDIO_APPLICATION_LOCAL 310
+#define ID_AUDIO_APPLICATION_LOCAL_FALLBACK 311
 #define ID_AUDIO_CODEC             320
 #define ID_AUDIO_CHANNELS          330
 #define ID_AUDIO_SAMPLERATE        340
@@ -194,7 +196,7 @@ static void Config_ShowDonateDialog(HWND Parent);
 #define COL10W 144
 #define COL11W 130
 #define ROW0H 112
-#define ROW1H 152
+#define ROW1H 166
 #define ROW2H 70
 #define ROW3H 46
 
@@ -1198,7 +1200,9 @@ static void Config__UpdateApplicationLocalAudioControl(HWND Window)
 {
 	BOOL CanCaptureLocal = AudioCapture_CanCaptureApplicationLocal();
 	BOOL CaptureAudio = IsDlgButtonChecked(Window, ID_AUDIO_CAPTURE) == BST_CHECKED;
+	BOOL AppLocal = IsDlgButtonChecked(Window, ID_AUDIO_APPLICATION_LOCAL) == BST_CHECKED;
 	EnableWindow(GetDlgItem(Window, ID_AUDIO_APPLICATION_LOCAL), CanCaptureLocal && CaptureAudio);
+	EnableWindow(GetDlgItem(Window, ID_AUDIO_APPLICATION_LOCAL_FALLBACK), CanCaptureLocal && CaptureAudio && AppLocal);
 }
 
 static void Config__SetDialogValues(HWND Window, Config* C)
@@ -1242,6 +1246,7 @@ static void Config__SetDialogValues(HWND Window, Config* C)
 	// audio
 	CheckDlgButton(Window, ID_AUDIO_CAPTURE, C->CaptureAudio);
 	CheckDlgButton(Window, ID_AUDIO_APPLICATION_LOCAL, C->ApplicationLocalAudio);
+	CheckDlgButton(Window, ID_AUDIO_APPLICATION_LOCAL_FALLBACK, C->ApplicationLocalAudioFallback);
 	SendDlgItemMessageW(Window, ID_AUDIO_CODEC, CB_SETCURSEL, C->AudioCodec, 0);
 	SendDlgItemMessageW(Window, ID_AUDIO_CHANNELS, CB_SETCURSEL, C->AudioChannels - 1, 0);
 	WCHAR Text[64];
@@ -1640,6 +1645,7 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			// audio
 			C->CaptureAudio = IsDlgButtonChecked(Window, ID_AUDIO_CAPTURE);
 			C->ApplicationLocalAudio = IsDlgButtonChecked(Window, ID_AUDIO_APPLICATION_LOCAL);
+			C->ApplicationLocalAudioFallback = IsDlgButtonChecked(Window, ID_AUDIO_APPLICATION_LOCAL_FALLBACK);
 			C->AudioCodec = (DWORD)Config__GetComboIndex(Window, ID_AUDIO_CODEC, C->AudioCodec);
 			C->AudioChannels = (DWORD)Config__GetComboIndex(Window, ID_AUDIO_CHANNELS,
 				(LRESULT)C->AudioChannels - 1) + 1;
@@ -1812,6 +1818,11 @@ static LRESULT CALLBACK Config__DialogProc(HWND Window, UINT Message, WPARAM WPa
 			return TRUE;
 		}
 		else if (Control == ID_AUDIO_CAPTURE && HIWORD(WParam) == BN_CLICKED)
+		{
+			Config__UpdateApplicationLocalAudioControl(Window);
+			return TRUE;
+		}
+		else if (Control == ID_AUDIO_APPLICATION_LOCAL && HIWORD(WParam) == BN_CLICKED)
 		{
 			Config__UpdateApplicationLocalAudioControl(Window);
 			return TRUE;
@@ -2258,6 +2269,7 @@ void Config_Defaults(Config* C)
 		// audio
 		.CaptureAudio = TRUE,
 		.ApplicationLocalAudio = TRUE,
+		.ApplicationLocalAudioFallback = FALSE,
 		.AudioCodec = CONFIG_AUDIO_AAC,
 		.AudioChannels = 2,
 		.AudioSamplerate = 48000,
@@ -2457,6 +2469,7 @@ void Config_Load(Config* C, LPCWSTR FileName)
 	// audio
 	Config__GetBool(FileName, L"CaptureAudio", &C->CaptureAudio);
 	Config__GetBool(FileName, L"ApplicationLocalAudio", &C->ApplicationLocalAudio);
+	Config__GetBool(FileName, L"ApplicationLocalAudioFallback", &C->ApplicationLocalAudioFallback);
 	Config__GetStr(FileName, L"AudioCodec", &C->AudioCodec, gAudioCodecs);
 	Config__GetInt(FileName, L"AudioChannels", &C->AudioChannels, (DWORD[]) { 1, 2, 0 });
 	Config__GetInt(FileName, L"AudioSamplerate", &C->AudioSamplerate, gAudioSamplerates);
@@ -2539,6 +2552,7 @@ void Config_Save(Config* C, LPCWSTR FileName)
 	// audio
 	WritePrivateProfileStringW(INI_SECTION, L"CaptureAudio", C->CaptureAudio ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"ApplicationLocalAudio", C->ApplicationLocalAudio ? L"1" : L"0", FileName);
+	WritePrivateProfileStringW(INI_SECTION, L"ApplicationLocalAudioFallback", C->ApplicationLocalAudioFallback ? L"1" : L"0", FileName);
 	WritePrivateProfileStringW(INI_SECTION, L"AudioCodec", gAudioCodecs[C->AudioCodec], FileName);
 	Config__WriteInt(FileName, L"AudioChannels", C->AudioChannels);
 	Config__WriteInt(FileName, L"AudioSamplerate", C->AudioSamplerate);
@@ -2624,6 +2638,7 @@ BOOL Config_ShowDialog(Config* C)
 				{
 					{ "Capture Au&dio",           ID_AUDIO_CAPTURE,           ITEM_CHECKBOX     },
 					{ "&Local Audio (no calls)",  ID_AUDIO_APPLICATION_LOCAL, ITEM_CHECKBOX     },
+					{ "System audio fallback",   ID_AUDIO_APPLICATION_LOCAL_FALLBACK, ITEM_CHECKBOX },
 					{ "Codec",                    ID_AUDIO_CODEC,             ITEM_COMBOBOX, 60 },
 					{ "Channels",                 ID_AUDIO_CHANNELS,          ITEM_COMBOBOX, 60 },
 					{ "Samplerate",               ID_AUDIO_SAMPLERATE,        ITEM_COMBOBOX, 60 },

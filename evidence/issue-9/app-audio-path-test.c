@@ -187,8 +187,10 @@ static void Capture_Poll(AudioCapture* Capture, double* Peak, unsigned long long
 int main(int Argc, char** Argv)
 {
     const char* Mode = Argc > 1 ? Argv[1] : "media";
-    BOOL Endpoint = _stricmp(Mode, "endpoint") == 0;
+    BOOL Endpoint = _stricmp(Mode, "endpoint") == 0 || _stricmp(Mode, "endpointpref") == 0;
+    BOOL EndpointPreferred = _stricmp(Mode, "endpointpref") == 0;
     BOOL BadWindow = _stricmp(Mode, "badhwnd") == 0;
+    BOOL Hold = _stricmp(Mode, "hold") == 0;
 
     HRESULT Hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
     if (FAILED(Hr))
@@ -216,7 +218,7 @@ int main(int Argc, char** Argv)
     }
 
     ToneRenderer Tone = { 0 };
-    AUDIO_STREAM_CATEGORY Category = ParseCategory(Mode);
+    AUDIO_STREAM_CATEGORY Category = ParseCategory((Hold && Argc > 2) ? Argv[2] : Mode);
     if (!Tone_Start(&Tone, Category))
     {
         printf("tone start failed\n");
@@ -225,8 +227,44 @@ int main(int Argc, char** Argv)
         return 1;
     }
 
+    if (Hold)
+    {
+        ShowWindow(Window, SW_SHOW);
+        SetWindowTextW(Window, L"comm-tone-window");
+        DWORD Seconds = Argc > 3 ? (DWORD)atoi(Argv[3]) : 30;
+        DWORD HoldStart = GetTickCount();
+        while (GetTickCount() - HoldStart < Seconds * 1000)
+        {
+            Tone_Fill(&Tone);
+            Sleep(5);
+        }
+        Tone_Stop(&Tone);
+        DestroyWindow(Window);
+        CoUninitialize();
+        return 0;
+    }
+
     AudioCapture Capture = { 0 };
-    BOOL Started = AudioCapture_Start(&Capture, Endpoint ? NULL : Window);
+    WAVEFORMATEXTENSIBLE Preferred = { 0 };
+    BOOL Started = FALSE;
+    if (EndpointPreferred)
+    {
+        Preferred.Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+        Preferred.Format.nChannels = 2;
+        Preferred.Format.wBitsPerSample = 32;
+        Preferred.Format.nSamplesPerSec = 48000;
+        Preferred.Format.nBlockAlign = (Preferred.Format.nChannels * Preferred.Format.wBitsPerSample) / 8;
+        Preferred.Format.nAvgBytesPerSec = Preferred.Format.nSamplesPerSec * Preferred.Format.nBlockAlign;
+        Preferred.Format.cbSize = sizeof(Preferred) - sizeof(Preferred.Format);
+        Preferred.Samples.wValidBitsPerSample = Preferred.Format.wBitsPerSample;
+        Preferred.dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+        Preferred.SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+        Started = AudioCapture_StartEndpoint(&Capture, &Preferred.Format);
+    }
+    else
+    {
+        Started = AudioCapture_Start(&Capture, Endpoint ? NULL : Window);
+    }
     printf("mode=%s started=%u\n", Mode, Started ? 1u : 0u);
     if (!Started)
     {
