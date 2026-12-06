@@ -7,6 +7,7 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 ## Status
 
 - Current release: CamStudio 3.3.0, November 2026 — the adaptive frame rate now reacts and recovers correctly, audio keeps sync under pressure, video is prioritised under load, diagnostics are off by default, and CLI one-shots can run alongside the tray app; 3.2.0 was the first public source release
+- Beta: CamStudio 3.4.0 beta 1, December 2026 — pre-flight check, recording HUD, post-recording summary, JSON manifest, local diagnostic report, disk guard and tray health tooltip ([beta page](https://camstudio.org/camstudio-3-4-beta))
 - Previous: CamStudio 3.1 beta (March 2026); CamStudio 3.0 (March 2025)
 - Supported platforms: Windows 10 version 1903 or later, and Windows 11
 - Architecture: 64-bit
@@ -21,6 +22,13 @@ Originally released in 2001, CamStudio has been revived for modern Windows with 
 - System audio capture and application-local audio capture
 - AAC and FLAC audio encoding
 - Configurable output folder and optional "open when finished" behavior
+- Pre-flight check panel with a target preview (monitor, window or region), live microphone and system-audio meters, free disk space, an approximate recording time, the encoder settings and a kept 5-second test ([details](docs/2026-11-30-c1-validation.md))
+- Recording HUD while a recording is running: `STARTING`/`REC`/`PAUSED`, elapsed time with pauses excluded, microphone and system levels, free space and pause/resume/stop, excluded from the output with display affinity and click-through outside its controls ([details](docs/2026-11-30-c2-validation.md))
+- Tray health tooltip with `Ready`, `Recording` and `Paused` elapsed time and a `Problem` reason, using the same pause-excluded clock as the HUD ([details](docs/2026-12-05-c7-validation.md))
+- Post-recording summary with duration, resolution, frame rate, audio, drops and size, plus Open, Show in folder, Copy path and Delete
+- JSON manifest beside every finished recording with SHA-256, UTC timestamps, the settings actually used and drop counters ([schema](docs/recording-manifest.md))
+- Local diagnostic report from the tray menu: a chosen folder with app, Windows, GPU/driver and settings details plus the tail of opt-in diagnostics, no recording content and nothing uploaded ([details](docs/2026-11-30-c5-validation.md))
+- Disk guard with a start-time refusal, an in-recording low-space warning and a clean stop before the drive fills ([details](docs/2026-11-30-c6-validation.md))
 - Recording limits by duration or file size
 - Fragmented MP4 by default for H.264, so a crash, kill or logoff keeps the recording playable; unfinished files are renamed and listed at next launch
 - Resolution, frame rate, bitrate, and scaling controls
@@ -43,7 +51,7 @@ Use the same hotkey again to stop the recording.
 2. Launch `camstudio-x64.exe`. V3 builds are distributed as a portable executable.
 3. Choose your output folder, capture mode, video codec, and audio settings.
 4. Start recording with one of the default hotkeys.
-5. Press the same hotkey again to stop. CamStudio saves the recording as an MP4 file.
+5. Press the same hotkey again to stop. CamStudio saves the recording as an MP4 file, shows a summary, and writes a JSON manifest beside it.
 
 ## Brief History
 
@@ -86,6 +94,9 @@ Notes:
 - H.264 is the default and most compatible codec.
 - H.265/HEVC and AV1 depend on driver and hardware support.
 - Some HEVC workflows may require Microsoft HEVC Video Extensions.
+- The recording HUD uses `WDA_EXCLUDEFROMCAPTURE`. It appears only on Windows
+  10 version 2004 or later; older supported builds record without the HUD
+  rather than putting a block in the recording.
 
 ## Building From Source
 
