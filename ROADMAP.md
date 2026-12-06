@@ -689,3 +689,6 @@ telemetry, and the portable single exe stays.
   elapsed time and problem states, the same pause-excluded clock as the C2 HUD,
   a 1-second timer only while recording, and no new balloons or network calls;
   the rest of 3.4 remains open.
+- 6 December 2026: CamStudio 3.4.0 beta 1 was cut from `release/3.4-beta` for
+  testing; 3.3.0 remains the stable download. C1 remains not done until the
+  first-time-user pilot is run with the beta testers.

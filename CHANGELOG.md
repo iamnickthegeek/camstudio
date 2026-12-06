@@ -1,7 +1,8 @@
 Changelog
 =========
 
-##### Unreleased (3.4 development)
+##### 2026.12.06 (3.4.0 beta 1)
+ * beta release for testing; CamStudio 3.3.0 remains the stable public download and `latest.txt` is unchanged
  * add the C1 pre-flight check panel: a modeless window opened from the tray menu or the optional “Show Pre-flight Before Recording” setting shows the chosen monitor, window or region with a still preview, live microphone and system-audio meters, free space in the actual output folder, an approximate recording time and the encoder settings that will be used; hotkey recording still starts immediately when the setting is off, and CLI/headless runs never see the panel
  * choose the target in the panel and Start records that target, not the foreground window at click time; windows are enumerated with visible/non-tool/capture-exclusion filters, and the existing region overlay gained a select-only mode so a region can be reviewed before recording
  * add live audio metering without touching the recording path: the panel opens its own preview devices for its lifetime and closes them before any recording; a non-consuming peak snapshot lets the 5-second test confirm the microphone or system source was not silent
