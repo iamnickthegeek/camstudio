@@ -1,10 +1,13 @@
 Changelog
 =========
 
-##### 2026.12.06 (3.4.0 beta 1)
- * beta release for testing; CamStudio 3.3.0 remains the stable public download and `latest.txt` is unchanged
+##### 2026.12.06 (3.4.0 beta 2)
+ * beta 2 includes everything in beta 1 and fixes silent Teams/Zoom/Discord call audio in window recordings (issue #9); CamStudio 3.3.0 remains the stable public download and `latest.txt` is unchanged
  * audio: label the application-local option "Local Audio (no calls)", remove an invalid `IAudioClient::GetMixFormat` call on the process-loopback device, fail the recording cleanly if the audio client cannot initialize, and explain in pre-flight/summary that Teams/Zoom/Discord call audio needs the option off (issue #9)
  * audio: add the opt-in **System audio fallback** setting. With Local Audio on, endpoint loopback runs beside the app stream and the encoder uses it only while the app stream is silent, so Teams/Zoom/Discord call audio is recorded without turning app-local off; the setting is off by default and records all sound on the output device while active
+
+##### 2026.12.06 (3.4.0 beta 1)
+ * beta release for testing; CamStudio 3.3.0 remains the stable public download and `latest.txt` is unchanged
  * add the C1 pre-flight check panel: a modeless window opened from the tray menu or the optional “Show Pre-flight Before Recording” setting shows the chosen monitor, window or region with a still preview, live microphone and system-audio meters, free space in the actual output folder, an approximate recording time and the encoder settings that will be used; hotkey recording still starts immediately when the setting is off, and CLI/headless runs never see the panel
  * choose the target in the panel and Start records that target, not the foreground window at click time; windows are enumerated with visible/non-tool/capture-exclusion filters, and the existing region overlay gained a select-only mode so a region can be reviewed before recording
  * add live audio metering without touching the recording path: the panel opens its own preview devices for its lifetime and closes them before any recording; a non-consuming peak snapshot lets the 5-second test confirm the microphone or system source was not silent
