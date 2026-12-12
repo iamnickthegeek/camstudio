@@ -1,7 +1,7 @@
 # CamStudio usability roadmap
 
 **Status:** Draft for review
-**Last updated:** 29 November 2026
+**Last updated:** 5 December 2026
 **Applies to:** CamStudio 3.4-3.7 (provisional)
 **Owner:** Nick
 **Scope:** usability, reliability and accessibility of the desktop app
@@ -130,6 +130,19 @@ Risk is delivery risk, not user risk.
 - Pause, resume and stop work from the HUD. The HUD is click-through outside
   its controls.
 - Causes no more than a 1% frame-rate loss at 1080p60 on the reference machine.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c2-validation.md` for the test table, screenshots and
+  performance runs. The HUD appeared 69-110 ms after the hotkey, was absent at
+  idle and after stop, and both windows reported display affinity `0x11`.
+  Monitor, window and region recordings had no HUD in extracted frames while a
+  test build without exclusion showed it. Pause/resume/stop worked from the
+  card and clicks outside the controls passed through. Free space matched the
+  output folder and C6 still warned and stopped. Three paired 1080p60 runs
+  changed the frame count by at most -0.40% with 0 dropped frames. 100/150/200%
+  and the host's 225% had no clipped text, high contrast and CLI exit codes
+  0/1/2/3 passed, and there were no new network calls. If the OS cannot exclude
+  the HUD it is suppressed, so the HUD requires Windows 10 2004 or later. The
+  rest of 3.4 remains open.
 
 **C3 - Post-recording summary**
 
@@ -139,6 +152,12 @@ Risk is delivery risk, not user risk.
 - Actions: Open, Show in folder, Copy path, Delete. Trim appears here once 3.6
   lands.
 - Never blocks a CLI one-shot or a headless run.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c3-c4-validation.md` for the test table and screenshots.
+  The summary appeared 0.38-1.14 s after stop; all four actions were present,
+  Copy path and confirmed Delete were exercised, and Open/Show in folder use the
+  existing shell helpers; a CLI one-shot showed no summary; 8 s video-only and
+  5-minute 1080p60 mic+system runs were recorded.
 
 **C4 - JSON manifest**
 
@@ -149,6 +168,12 @@ Risk is delivery risk, not user risk.
 - Written atomically. If the manifest cannot be written, the recording still
   saves and the summary says so.
 - The hash matches `certutil -hashfile <file> SHA256`.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c3-c4-validation.md` for the test table and evidence. The
+  manifest parsed with `ConvertFrom-Json`; SHA-256 and size matched `certutil`
+  and `ffprobe`; frames matched the packet count; a forced write failure kept
+  the recording, warned quietly and left the CLI exit code at 0; recovered
+  files get a `recovered` manifest. Schema: `docs/recording-manifest.md`.
 
 **C5 - Crash-report bundle**
 
@@ -157,6 +182,14 @@ Risk is delivery risk, not user risk.
   paths optional, and the last few megabytes of diagnostics.
 - The user chooses the folder. Nothing is uploaded.
 - Typically under 10 MB in the normal case.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c5-validation.md` for the bundle layout, redaction rules,
+  test table, size measurements and screenshots. **Create diagnostic report...**
+  in the tray menu builds a chosen folder with a readable summary, settings,
+  system/GPU/driver details and the capped tail of the opt-in diagnostics. It
+  contains no recording content, is disabled while recording, redacts paths by
+  default with an explicit opt-in checkbox, writes atomically, never overwrites
+  and uploads nothing. The rest of 3.4 remains open.
 
 **C6 - Disk guard**
 
@@ -166,11 +199,32 @@ Risk is delivery risk, not user risk.
   reached.
 - At the guard, recording stops cleanly and the file remains playable.
 - A true disk-full test is added to the validation matrix.
+- Status: passed on the reference machine, 30 November 2026. See
+  `docs/2026-11-30-c6-validation.md` for the thresholds, test table and
+  screenshots. The start refusal shows the folder, free space, guard and an
+  action; the default warning is 1024 MB for a 512 MB guard; a real 7.5 GB
+  scratch volume produced the warning, a guard stop that finalized a playable
+  MP4 with a matching manifest hash, and a guard-off true disk-full that kept a
+  playable `.tmp` without hanging. A 504 MB free-space guard stop still
+  finalized. The tray balloon was posted but Windows did not render it on this
+  machine; the tray tooltip and title carried the warning and were captured.
+  The rest of 3.4 remains open.
 
 **C7 - Tray health**
 
 - Tooltip states: Ready, Recording 00:12:34, Paused, Problem.
 - No new notification spam.
+- Status: passed on the reference machine, 5 December 2026. See
+  `docs/2026-12-05-c7-validation.md` for the state table, problem triggers, C6
+  interaction, test table and evidence. One builder produces
+  `CamStudio - Ready`, `Recording 00:12:34`, `Paused 00:12:34` and
+  `Problem - <reason>`; the clock is the C2 active timeline with pauses
+  excluded, refreshed by a 1-second timer only while recording and not paused.
+  Start, pause, resume, stop, low-space warning/clear and the problem states
+  update immediately, with no new balloon, second icon or network call. Start
+  failure, write failure/encoder timeout, manifest failure and a C6 guard stop
+  set the problem state, which clears on the next successful start or a
+  restart. The rest of 3.4 remains open.
 
 ### Test plan
 
@@ -581,15 +635,14 @@ They are not a substitute for the task tests.
 | Manifest | Always written. It is small and is the foundation for later work. |
 | Settings dialog | Extend the current dialog for 3.4-3.7. A tabbed redesign is a separate future project, not part of this roadmap. |
 | Blur | Post-record only in this release. No live blur. |
+| Crash bundle | A folder is the deliverable. No zip compressor, no upload and no automatic crash handler in this slice. |
 
 ### Still open
 
 1. Presets: per-user, per-machine, or stored in the portable INI?
-2. Crash bundle: folder or zip? (Recommendation: folder first; zip only if a
-   small built-in compressor is acceptable.)
-3. Cursor highlight: live or post? (Recommendation: live, measured.)
-4. Screenshot: PNG only, or PNG and JPG?
-5. Localisation: which languages, and is string externalisation funded in 3.7
+2. Cursor highlight: live or post? (Recommendation: live, measured.)
+3. Screenshot: PNG only, or PNG and JPG?
+4. Localisation: which languages, and is string externalisation funded in 3.7
    or later?
 
 ## Public summary for the website
@@ -616,3 +669,26 @@ telemetry, and the portable single exe stays.
   releases are now gated by exit criteria.
 - 29 November 2026: resolved the five blocking decisions; the Settings dialog
   is extended, not redesigned, in this roadmap.
+- 30 November 2026: C3 (post-recording summary) and C4 (JSON manifest) passed
+  their acceptance criteria on the reference machine; the rest of 3.4 remains
+  open.
+- 30 November 2026: C6 (disk guard and low-space warnings) passed its acceptance
+  criteria on the reference machine, including a true disk-full test on a
+  disposable USB volume; the rest of 3.4 remains open.
+- 30 November 2026: C2 (recording HUD) passed its acceptance criteria on the
+  reference machine, including display-affinity exclusion from monitor, window
+  and region captures, click-through, 69-110 ms appearance and three paired
+  1080p60 performance runs; the rest of 3.4 remains open.
+- 30 November 2026: C5 (local diagnostic report) passed its acceptance criteria
+  on the reference machine: a tray-created folder with app, Windows, GPU/driver
+  and settings details plus the capped tail of opt-in diagnostics, no recording
+  content, paths redacted by default, atomic and local only; the rest of 3.4
+  remains open.
+- 5 December 2026: C7 (tray health tooltip) passed its acceptance criteria on the
+  reference machine: one tooltip builder with Ready, Recording and Paused
+  elapsed time and problem states, the same pause-excluded clock as the C2 HUD,
+  a 1-second timer only while recording, and no new balloons or network calls;
+  the rest of 3.4 remains open.
+- 6 December 2026: CamStudio 3.4.0 beta 1 was cut from `release/3.4-beta` for
+  testing; 3.3.0 remains the stable download. C1 remains not done until the
+  first-time-user pilot is run with the beta testers.

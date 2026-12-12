@@ -97,6 +97,10 @@ typedef struct
 
 	volatile LONG VideoDiscontinuity;
 	UINT64 VideoLastTime;
+	// Last timestamp the sink writer processed, in MF 100ns units. Read from
+	// the writer during finalize; this is the file timeline, not the capture
+	// clock, so dropped audio and stream ticks cannot inflate it.
+	LONGLONG FinalEndTime;
 	BOOL   VideoHaveLastFrame;
 	volatile LONG WriteFailed; // a sink writer call failed; the recording cannot continue
 	DWORD  VideoLastFrameSampleIndex;
@@ -161,6 +165,9 @@ typedef struct
 	_Atomic(uint64_t) DiagMicBackpressure;
 	_Atomic(uint64_t) DiagAudioDropped;
 	_Atomic(uint64_t) DiagMicDropped;
+	// Video samples actually written. The manifest reports this as the frame
+	// count instead of guessing it from duration * fps.
+	_Atomic(uint64_t) VideoFramesWritten;
 }
 Encoder;
 
@@ -190,6 +197,12 @@ typedef struct
 	Config* Config;
 }
 EncoderConfig;
+
+// The one output-size calculation used by both Encoder_Start and the
+// pre-flight panel. It never upscales beyond the input and rounds the output
+// dimensions up to even pixels, exactly as the encoder does.
+static void Encoder_ComputeOutputSize(DWORD InputWidth, DWORD InputHeight,
+	DWORD MaxWidth, DWORD MaxHeight, DWORD* OutputWidth, DWORD* OutputHeight);
 
 static void Encoder_Init(Encoder* Encoder);
 static BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config);
@@ -688,6 +701,80 @@ void Encoder_Init(Encoder* Encoder)
 	Encoder->StopTimedOut = FALSE;
 }
 
+void Encoder_ComputeOutputSize(DWORD InputWidth, DWORD InputHeight,
+	DWORD MaxWidth, DWORD MaxHeight, DWORD* OutputWidth, DWORD* OutputHeight)
+{
+	DWORD W = InputWidth;
+	DWORD H = InputHeight;
+	DWORD OW = MaxWidth;
+	DWORD OH = MaxHeight;
+
+	if (OW != 0 && OH == 0)
+	{
+		// limit max width
+		if (OW < W)
+		{
+			OH = H * OW / W;
+		}
+		else
+		{
+			OW = W;
+			OH = H;
+		}
+	}
+	else if (OW == 0 && OH != 0)
+	{
+		// limit max height
+		if (OH < H)
+		{
+			OW = W * OH / H;
+		}
+		else
+		{
+			OW = W;
+			OH = H;
+		}
+	}
+	else if (OW != 0 && OH != 0)
+	{
+		// limit max width and max height
+		if (OW * H < OH * W)
+		{
+			if (OW < W)
+			{
+				OH = H * OW / W;
+			}
+			else
+			{
+				OW = W;
+				OH = H;
+			}
+		}
+		else
+		{
+			if (OH < H)
+			{
+				OW = W * OH / H;
+			}
+			else
+			{
+				OW = W;
+				OH = H;
+			}
+		}
+	}
+	else
+	{
+		// use original size
+		OW = W;
+		OH = H;
+	}
+
+	// must be multiple of 2, round upwards
+	*OutputWidth = (OW + 1) & ~1;
+	*OutputHeight = (OH + 1) & ~1;
+}
+
 BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, const EncoderConfig* Config)
 {
 	if (Encoder->Abandoned || Encoder->WorkerThread != NULL)
@@ -707,75 +794,15 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 
 	DWORD InputWidth = Config->Width;
 	DWORD InputHeight = Config->Height;
-	DWORD OutputWidth = Config->Config->VideoMaxWidth;
-	DWORD OutputHeight = Config->Config->VideoMaxHeight;
-
-	if (OutputWidth != 0 && OutputHeight == 0)
-	{
-		// limit max width
-		if (OutputWidth < InputWidth)
-		{
-			OutputHeight = InputHeight * OutputWidth / InputWidth;
-		}
-		else
-		{
-			OutputWidth = InputWidth;
-			OutputHeight = InputHeight;
-		}
-	}
-	else if (OutputWidth == 0 && OutputHeight != 0)
-	{
-		// limit max height
-		if (OutputHeight < InputHeight)
-		{
-			OutputWidth = InputWidth * OutputHeight / InputHeight;
-		}
-		else
-		{
-			OutputWidth = InputWidth;
-			OutputHeight = InputHeight;
-		}
-	}
-	else if (OutputWidth != 0 && OutputHeight != 0)
-	{
-		// limit max width and max height
-		if (OutputWidth * InputHeight < OutputHeight * InputWidth)
-		{
-			if (OutputWidth < InputWidth)
-			{
-				OutputHeight = InputHeight * OutputWidth / InputWidth;
-			}
-			else
-			{
-				OutputWidth = InputWidth;
-				OutputHeight = InputHeight;
-			}
-		}
-		else
-		{
-			if (OutputHeight < InputHeight)
-			{
-				OutputWidth = InputWidth * OutputHeight / InputHeight;
-			}
-			else
-			{
-				OutputWidth = InputWidth;
-				OutputHeight = InputHeight;
-			}
-		}
-	}
-	else
-	{
-		// use original size
-		OutputWidth = InputWidth;
-		OutputHeight = InputHeight;
-	}
+	DWORD OutputWidth;
+	DWORD OutputHeight;
+	Encoder_ComputeOutputSize(InputWidth, InputHeight,
+		Config->Config->VideoMaxWidth, Config->Config->VideoMaxHeight,
+		&OutputWidth, &OutputHeight);
 
 	// must be multiple of 2, round upwards
 	InputWidth = (InputWidth + 1) & ~1;
 	InputHeight = (InputHeight + 1) & ~1;
-	OutputWidth = (OutputWidth + 1) & ~1;
-	OutputHeight = (OutputHeight + 1) & ~1;
 
 	BOOL Result = FALSE;
 	IMFSinkWriter* Writer = NULL;
@@ -1302,6 +1329,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	Encoder->StartTime = 0;
 	Encoder->AudioNextSampleTime = 0;
 	Encoder->MicNextSampleTime = 0;
+	Encoder->FinalEndTime = 0;
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 	atomic_store_explicit(&Encoder->DiagVideoSampleWaitFailures, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagVideoDuplicateFrames, 0, memory_order_relaxed);
@@ -1311,6 +1339,7 @@ BOOL Encoder_Start(Encoder* Encoder, ID3D11Device* Device, LPWSTR FileName, cons
 	atomic_store_explicit(&Encoder->DiagMicBackpressure, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagAudioDropped, 0, memory_order_relaxed);
 	atomic_store_explicit(&Encoder->DiagMicDropped, 0, memory_order_relaxed);
+	atomic_store_explicit(&Encoder->VideoFramesWritten, 0, memory_order_relaxed);
 	Encoder->Writer = Writer;
 	Writer = NULL;
 	Resampler = NULL;
@@ -1385,6 +1414,22 @@ static BOOL Encoder__Finalize(Encoder* Encoder)
 	HRESULT FinalizeResult = E_FAIL;
 	if (Encoder->Writer)
 	{
+		// The last timestamp the writer processed is the best source for the
+		// container duration. Capture it before Finalize releases the writer.
+		MF_SINK_WRITER_STATISTICS Stats = { .cb = sizeof(Stats) };
+		LONGLONG EndTime = 0;
+		if (SUCCEEDED(IMFSinkWriter_GetStatistics(Encoder->Writer, Encoder->VideoStreamIndex, &Stats)))
+		{
+			EndTime = Stats.llLastTimestampProcessed;
+		}
+		if (Encoder->AudioStreamIndex >= 0 &&
+			SUCCEEDED(IMFSinkWriter_GetStatistics(Encoder->Writer, Encoder->AudioStreamIndex, &Stats)) &&
+			Stats.llLastTimestampProcessed > EndTime)
+		{
+			EndTime = Stats.llLastTimestampProcessed;
+		}
+		Encoder->FinalEndTime = EndTime;
+
 		FinalizeResult = IMFSinkWriter_Finalize(Encoder->Writer);
 		IMFSinkWriter_Release(Encoder->Writer);
 		Encoder->Writer = NULL;
@@ -1462,7 +1507,8 @@ BOOL Encoder_Stop(Encoder* Encoder)
 static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Timestamp)
 {
 	IMFSample* Sample = Encoder->VideoSample[Index];
-	HR(IMFSample_SetSampleDuration(Sample, MFllMulDiv(Encoder->FramerateDen, MF_UNITS_PER_SECOND, Encoder->FramerateNum, 0)));
+	LONGLONG Duration = MFllMulDiv(Encoder->FramerateDen, MF_UNITS_PER_SECOND, Encoder->FramerateNum, 0);
+	HR(IMFSample_SetSampleDuration(Sample, Duration));
 	HR(IMFSample_SetSampleTime(Sample, Timestamp));
 
 	if (InterlockedExchange(&Encoder->VideoDiscontinuity, 0))
@@ -1491,6 +1537,7 @@ static BOOL Encoder__WriteVideoSample(Encoder* Encoder, DWORD Index, LONGLONG Ti
 	}
 
 	IMFSample_Release(Sample);
+	atomic_fetch_add_explicit(&Encoder->VideoFramesWritten, 1, memory_order_relaxed);
 	Encoder->VideoHaveLastFrame = TRUE;
 	Encoder->VideoLastFrameSampleIndex = Index;
 	return TRUE;

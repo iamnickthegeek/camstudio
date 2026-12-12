@@ -32,6 +32,11 @@ typedef struct
 	_Atomic(uint64_t) OverflowCount;
 	_Atomic(uint64_t) NearOverflowCount;
 	_Atomic(uint32_t) MaxBufferedBytes;
+	// Peak absolute sample in the last blocks, scaled 0..1000000. The capture
+	// thread updates it as data arrives, so a meter can read it without
+	// consuming the ring. Reading resets it; a recording that is never polled
+	// keeps the peak for the whole session.
+	_Atomic(uint32_t) PeakLevel;
 }
 AudioCapture;
 
@@ -57,6 +62,10 @@ static bool AudioCapture_CanCaptureApplicationLocal(void);
 
 // make sure CoInitializeEx has been called before calling Start()
 static bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow);
+// Start endpoint loopback with an explicit capture format (PreferredFormat
+// NULL = the endpoint mix format). Used by the Application Local Audio fallback
+// so both streams share the encoder's format.
+static bool AudioCapture_StartEndpoint(AudioCapture* Capture, const WAVEFORMATEX* PreferredFormat);
 static void AudioCapture_Stop(AudioCapture* Capture);
 static void AudioCapture_Flush(AudioCapture* Capture);
 
@@ -72,6 +81,9 @@ static DWORD AudioCapture_EnumerateMicrophones(LPWSTR* OutNames, LPWSTR* OutIds,
 static bool AudioCapture_GetData(AudioCapture* Capture, AudioCaptureData* Data, uint64_t ExpectedTimestamp);
 static void AudioCapture_ReleaseData(AudioCapture* Capture, AudioCaptureData* Data);
 static uint32_t AudioCapture_GetBufferedBytes(AudioCapture* Capture);
+// Returns the peak absolute sample since the last call, 0..1, and resets the
+// window. Does not read or advance the ring.
+static float AudioCapture_GetPeakLevel(AudioCapture* Capture);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static void AudioCapture_GetDiagnostics(AudioCapture* Capture, AudioCaptureDiagnostics* Out);
 #endif
@@ -157,6 +169,80 @@ static IActivateAudioInterfaceCompletionHandlerVtbl AudioCaptureActivateVtbl =
 	.ActivateCompleted = &AudioCaptureActivate__ActivateCompleted,
 };
 
+static float AudioCapture__SamplePeak(const WAVEFORMATEX* Format, const BYTE* Sample)
+{
+	if (Format->wBitsPerSample == 32)
+	{
+		BOOL IsFloat = Format->wFormatTag == WAVE_FORMAT_IEEE_FLOAT;
+		if (Format->wFormatTag == WAVE_FORMAT_EXTENSIBLE && Format->cbSize >= 22)
+		{
+			const WAVEFORMATEXTENSIBLE* Ex = (const WAVEFORMATEXTENSIBLE*)Format;
+			IsFloat = IsEqualGUID(&Ex->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT);
+		}
+
+		if (IsFloat)
+		{
+			float Value;
+			CopyMemory(&Value, Sample, sizeof(Value));
+			return fabsf(Value);
+		}
+
+		int32_t Value;
+		CopyMemory(&Value, Sample, sizeof(Value));
+		return fabsf((float)Value / 2147483648.0f);
+	}
+	if (Format->wBitsPerSample == 16)
+	{
+		int16_t Value;
+		CopyMemory(&Value, Sample, sizeof(Value));
+		return fabsf((float)Value / 32768.0f);
+	}
+	if (Format->wBitsPerSample == 8)
+	{
+		return fabsf(((float)*Sample - 128.0f) / 128.0f);
+	}
+	return 0.0f;
+}
+
+// The capture thread already has the block in hand, so the peak costs one pass
+// over the samples and never touches the ring. This is the metering path the
+// pre-flight panel and the 5-second test use.
+static void AudioCapture__UpdatePeak(AudioCapture* Capture, const BYTE* Samples, UINT32 Frames)
+{
+	if (Capture->Format == NULL || Samples == NULL || Frames == 0)
+	{
+		return;
+	}
+
+	UINT32 Channels = Capture->Format->nChannels;
+	UINT32 BytesPerSample = Capture->Format->wBitsPerSample / 8;
+	float Peak = 0.0f;
+	for (UINT32 Frame = 0; Frame < Frames; Frame++)
+	{
+		const BYTE* Sample = Samples + (SIZE_T)Frame * Capture->Format->nBlockAlign;
+		for (UINT32 Channel = 0; Channel < Channels; Channel++)
+		{
+			float Value = AudioCapture__SamplePeak(Capture->Format, Sample);
+			if (Value > Peak)
+			{
+				Peak = Value;
+			}
+			Sample += BytesPerSample;
+		}
+	}
+
+	uint32_t Scaled = (uint32_t)(Peak * 1000000.0f + 0.5f);
+	if (Scaled > 1000000)
+	{
+		Scaled = 1000000;
+	}
+	uint32_t Previous = atomic_load_explicit(&Capture->PeakLevel, memory_order_relaxed);
+	while (Scaled > Previous &&
+		!atomic_compare_exchange_weak_explicit(&Capture->PeakLevel, &Previous, Scaled, memory_order_relaxed, memory_order_relaxed))
+	{
+	}
+}
+
 static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 {
 	AudioCapture* Capture = Arg;
@@ -221,6 +307,11 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 				atomic_fetch_add_explicit(&Capture->OverflowCount, 1, memory_order_relaxed);
 			}
 
+			if (!(Flags & AUDCLNT_BUFFERFLAGS_SILENT))
+			{
+				AudioCapture__UpdatePeak(Capture, Buffer, Frames);
+			}
+
 			HR(IAudioCaptureClient_ReleaseBuffer(CaptureClient, Frames));
 			Buffer = NULL;
 			Frames = 0;
@@ -234,6 +325,236 @@ static DWORD CALLBACK AudioCapture__Thread(LPVOID Arg)
 	return 0;
 }
 
+static bool AudioCapture__StartEndpointLoopback(AudioCapture* Capture, const WAVEFORMATEX* PreferredFormat)
+{
+	IMMDeviceEnumerator* Enumerator = NULL;
+	IMMDevice* Device = NULL;
+	IAudioClient* PlayClient = NULL;
+	IAudioClient* RecordClient = NULL;
+	IAudioCaptureClient* CaptureClient = NULL;
+	WAVEFORMATEX* Format = NULL;
+	bool PlayStarted = false;
+	bool Result = false;
+
+	HRESULT Hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void**)&Enumerator);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	Hr = IMMDeviceEnumerator_GetDefaultAudioEndpoint(Enumerator, eRender, eConsole, &Device);
+	if (FAILED(Hr))
+	{
+		// no playback device found
+		goto done;
+	}
+
+	// setup playback for silence, otherwise loopback recording does not provide any data if nothing is playing
+	Hr = IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&PlayClient);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+	{
+		WAVEFORMATEX* PlayFormat = NULL;
+		Hr = IAudioClient_GetMixFormat(PlayClient, &PlayFormat);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+
+		Hr = IAudioClient_Initialize(PlayClient, AUDCLNT_SHAREMODE_SHARED, 0, MF_UNITS_PER_SECOND, 0, PlayFormat, NULL);
+		if (FAILED(Hr))
+		{
+			CoTaskMemFree(PlayFormat);
+			goto done;
+		}
+
+		IAudioRenderClient* Render = NULL;
+		Hr = IAudioClient_GetService(PlayClient, &IID_IAudioRenderClient, (void**)&Render);
+		if (FAILED(Hr))
+		{
+			CoTaskMemFree(PlayFormat);
+			goto done;
+		}
+
+		BYTE* Buffer = NULL;
+		Hr = IAudioRenderClient_GetBuffer(Render, PlayFormat->nSamplesPerSec, &Buffer);
+		if (SUCCEEDED(Hr))
+		{
+			Hr = IAudioRenderClient_ReleaseBuffer(Render, PlayFormat->nSamplesPerSec, AUDCLNT_BUFFERFLAGS_SILENT);
+		}
+		IAudioRenderClient_Release(Render);
+		CoTaskMemFree(PlayFormat);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+
+		Hr = IAudioClient_Start(PlayClient);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+		PlayStarted = true;
+	}
+
+	// loopback recording
+	Hr = IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&RecordClient);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+	if (PreferredFormat != NULL)
+	{
+		UINT32 Size = sizeof(*PreferredFormat) + PreferredFormat->cbSize;
+		Format = CoTaskMemAlloc(Size);
+		if (Format == NULL)
+		{
+			goto done;
+		}
+		CopyMemory(Format, PreferredFormat, Size);
+		Flags |= AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+	}
+	else
+	{
+		Hr = IAudioClient_GetMixFormat(RecordClient, &Format);
+		if (FAILED(Hr))
+		{
+			goto done;
+		}
+	}
+
+	REFERENCE_TIME DefaultPeriod = 0;
+	REFERENCE_TIME MinimumPeriod = 0;
+	Hr = IAudioClient_GetDevicePeriod(RecordClient, &DefaultPeriod, &MinimumPeriod);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	Hr = IAudioClient_Initialize(RecordClient, AUDCLNT_SHAREMODE_SHARED, Flags, DefaultPeriod, 0, Format, NULL);
+	if (FAILED(Hr))
+	{
+		goto done;
+	}
+
+	Hr = IAudioClient_GetService(RecordClient, &IID_IAudioCaptureClient, (void**)&CaptureClient);
+	if (FAILED(Hr) || CaptureClient == NULL)
+	{
+		goto done;
+	}
+
+	Capture->PlayClient = PlayClient;
+	PlayClient = NULL;
+	Capture->RecordClient = RecordClient;
+	RecordClient = NULL;
+	Capture->CaptureClient = CaptureClient;
+	CaptureClient = NULL;
+	Capture->Format = Format;
+	Format = NULL;
+
+	Capture->StartPos = 0;
+	Capture->UseDeviceTimestamp = true;
+	Capture->CheckDeviceTimestamp = true;
+	Result = true;
+
+done:
+	if (PlayStarted && PlayClient)
+	{
+		IAudioClient_Stop(PlayClient);
+	}
+	if (CaptureClient)
+	{
+		IAudioCaptureClient_Release(CaptureClient);
+	}
+	if (Format)
+	{
+		CoTaskMemFree(Format);
+	}
+	if (RecordClient)
+	{
+		IAudioClient_Release(RecordClient);
+	}
+	if (PlayClient)
+	{
+		IAudioClient_Release(PlayClient);
+	}
+	if (Device)
+	{
+		IMMDevice_Release(Device);
+	}
+	if (Enumerator)
+	{
+		IMMDeviceEnumerator_Release(Enumerator);
+	}
+	return Result;
+}
+
+static bool AudioCapture__StartThread(AudioCapture* Capture)
+{
+	// it seems process local loopback device does not use any buffering, even when we asked for 1 second of buffer
+	// so we must implement our own ringbuffer to be able to dequeue incoming data as fast as possible
+
+	DWORD BufferSizeIndex;
+	_BitScanReverse(&BufferSizeIndex, max(65535u, 2u * Capture->Format->nAvgBytesPerSec - 1u));
+	uint32_t BufferSize = 1 << (BufferSizeIndex + 1);
+	Assert(BufferSize % 65536 == 0);
+
+	// allocate ringbuffer for 1 second of data, rounded up to next pow2, at least 64KB
+	uint8_t* Placeholder1 = (uint8_t*)VirtualAlloc2(NULL, NULL, 2 * BufferSize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+	uint8_t* Placeholder2 = (uint8_t*)Placeholder1 + BufferSize;
+	Assert(Placeholder1);
+
+	BOOL Ok = VirtualFree(Placeholder1, BufferSize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+	Assert(Ok);
+
+	HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, BufferSize, NULL);
+	Assert(Section);
+
+	void* View1 = MapViewOfFile3(Section, NULL, Placeholder1, 0, BufferSize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+	Assert(View1);
+
+	void* View2 = MapViewOfFile3(Section, NULL, Placeholder2, 0, BufferSize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+	Assert(View2);
+
+	CloseHandle(Section);
+	VirtualFree(Placeholder1, 0, MEM_RELEASE);
+	VirtualFree(Placeholder2, 0, MEM_RELEASE);
+
+	Capture->Buffer = View1;
+	Capture->BufferSize = BufferSize;
+	atomic_init(&Capture->BufferRead, 0);
+	atomic_init(&Capture->BufferWrite, 0);
+	atomic_init(&Capture->OverflowCount, 0);
+	atomic_init(&Capture->NearOverflowCount, 0);
+	atomic_init(&Capture->MaxBufferedBytes, 0);
+	atomic_init(&Capture->PeakLevel, 0);
+
+	Capture->Stop = false;
+
+	Capture->Event = CreateEventW(NULL, FALSE, FALSE, NULL);
+	Assert(Capture->Event);
+
+	Capture->Thread = CreateThread(NULL, 0, &AudioCapture__Thread, Capture, 0, NULL);
+	Assert(Capture->Thread);
+
+	HR(IAudioClient_SetEventHandle(Capture->RecordClient, Capture->Event));
+	HR(IAudioClient_Start(Capture->RecordClient));
+
+	LARGE_INTEGER Start;
+	QueryPerformanceCounter(&Start);
+	Capture->StartQpc = Start.QuadPart;
+
+	LARGE_INTEGER Freq;
+	QueryPerformanceFrequency(&Freq);
+	Capture->Freq = Freq.QuadPart;
+
+	return true;
+}
+
 bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 {
 	bool Result = false;
@@ -242,7 +563,7 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 	{
 		DWORD ProcessId;
 		DWORD ThreadId = GetWindowThreadProcessId(ApplicationWindow, &ProcessId);
-		if (!ThreadId)
+		if (!ThreadId || ProcessId == 0)
 		{
 			return false;
 		}
@@ -267,8 +588,9 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 		};
 		atomic_init(&ActivateCompletion.ReadyFlag, 0);
 
-		IActivateAudioInterfaceAsyncOperation* AsyncOperation;
-		if (FAILED(ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &Params, &ActivateCompletion.Handler, &AsyncOperation)))
+		IActivateAudioInterfaceAsyncOperation* AsyncOperation = NULL;
+		HRESULT AsyncResult = ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IID_IAudioClient, &Params, &ActivateCompletion.Handler, &AsyncOperation);
+		if (FAILED(AsyncResult) || AsyncOperation == NULL)
 		{
 			return false;
 		}
@@ -279,176 +601,99 @@ bool AudioCapture_Start(AudioCapture* Capture, HWND ApplicationWindow)
 			WaitOnAddress((PVOID)&ActivateCompletion.ReadyFlag, &ReadyFlag, sizeof(ReadyFlag), INFINITE);
 		}
 
-		HRESULT ActivateResult;
-		IUnknown* ActivateUnknown;
-		if (SUCCEEDED(IActivateAudioInterfaceAsyncOperation_GetActivateResult(AsyncOperation, &ActivateResult, &ActivateUnknown)) && SUCCEEDED(ActivateResult))
+		HRESULT ActivateResult = E_FAIL;
+		IUnknown* ActivateUnknown = NULL;
+		HRESULT GetResult = IActivateAudioInterfaceAsyncOperation_GetActivateResult(AsyncOperation, &ActivateResult, &ActivateUnknown);
+		IActivateAudioInterfaceAsyncOperation_Release(AsyncOperation);
+		if (FAILED(GetResult) || FAILED(ActivateResult) || ActivateUnknown == NULL)
 		{
-			IAudioClient* Client;
-			HR(IUnknown_QueryInterface(ActivateUnknown, &IID_IAudioClient, &Client));
-			IUnknown_Release(ActivateUnknown);
-			
-			// Get the mic's native format first
-			WAVEFORMATEX* NativeFormat;
-			HR(IAudioClient_GetMixFormat(Client, &NativeFormat));
-
-			// Override to match system audio format (float32, 48kHz, stereo)
-			WAVEFORMATEXTENSIBLE* FormatEx = CoTaskMemAlloc(sizeof(*FormatEx));
-			Assert(FormatEx);
-
-			FormatEx->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
-			FormatEx->Format.nChannels = 2;  // Force stereo to match system
-			FormatEx->Format.wBitsPerSample = 32;  // Force float32
-			FormatEx->Format.nSamplesPerSec = 48000;  // Force 48kHz
-			FormatEx->Format.nBlockAlign = (FormatEx->Format.nChannels * FormatEx->Format.wBitsPerSample) / 8;
-			FormatEx->Format.nAvgBytesPerSec = FormatEx->Format.nSamplesPerSec * FormatEx->Format.nBlockAlign;
-			FormatEx->Format.cbSize = sizeof(*FormatEx) - sizeof(FormatEx->Format);
-			FormatEx->Samples.wValidBitsPerSample = FormatEx->Format.wBitsPerSample;
-			FormatEx->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
-			FormatEx->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
-
-			CoTaskMemFree(NativeFormat);
-
-			DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-			HR(IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, Flags, MF_UNITS_PER_SECOND, 0, &FormatEx->Format, NULL));
-			HR(IAudioClient_GetService(Client, &IID_IAudioCaptureClient, (void**)&Capture->CaptureClient));
-
-			Capture->PlayClient = NULL;
-			Capture->RecordClient = Client;
-			Capture->Format = &FormatEx->Format;
-
-			Capture->StartPos = 0;
-			Capture->UseDeviceTimestamp = true;
-			Capture->CheckDeviceTimestamp = false;
-
-			Result = true;
-
-			IActivateAudioInterfaceAsyncOperation_Release(AsyncOperation);
-		}
-	}
-	else
-	{
-		IMMDeviceEnumerator* Enumerator;
-		HR(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void**)&Enumerator));
-
-		IMMDevice* Device;
-		if (FAILED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(Enumerator, eRender, eConsole, &Device)))
-		{
-			// no playback device found
-			IMMDeviceEnumerator_Release(Enumerator);
+			if (ActivateUnknown)
+			{
+				IUnknown_Release(ActivateUnknown);
+			}
 			return false;
 		}
 
-		// setup playback for slience, otherwise loopback recording does not provide any data if nothing is playing
+		IAudioClient* Client = NULL;
+		HRESULT QueryResult = IUnknown_QueryInterface(ActivateUnknown, &IID_IAudioClient, (void**)&Client);
+		IUnknown_Release(ActivateUnknown);
+		if (FAILED(QueryResult) || Client == NULL)
 		{
-			IAudioClient* Client;
-			HR(IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&Client));
-
-			WAVEFORMATEX* Format;
-			HR(IAudioClient_GetMixFormat(Client, &Format));
-			HR(IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, 0, MF_UNITS_PER_SECOND, 0, Format, NULL));
-
-			IAudioRenderClient* Render;
-			HR(IAudioClient_GetService(Client, &IID_IAudioRenderClient, &Render));
-
-			BYTE* Buffer;
-			HR(IAudioRenderClient_GetBuffer(Render, Format->nSamplesPerSec, &Buffer));
-			HR(IAudioRenderClient_ReleaseBuffer(Render, Format->nSamplesPerSec, AUDCLNT_BUFFERFLAGS_SILENT));
-			IAudioRenderClient_Release(Render);
-			CoTaskMemFree(Format);
-
-			HR(IAudioClient_Start(Client));
-			Capture->PlayClient = Client;
+			return false;
 		}
 
-		// loopback recording
+		// The process-loopback device does not implement GetMixFormat
+		// (E_NOTIMPL), and its result was never used: the format below is
+		// forced. Do not call it.
+
+		// Force float32, 48 kHz, stereo to match system audio.
+		WAVEFORMATEXTENSIBLE* FormatEx = CoTaskMemAlloc(sizeof(*FormatEx));
+		if (FormatEx == NULL)
 		{
-			IAudioClient* Client;
-			HR(IMMDevice_Activate(Device, &IID_IAudioClient, CLSCTX_ALL, NULL, (void**)&Client));
-
-			WAVEFORMATEX* Format;
-			HR(IAudioClient_GetMixFormat(Client, &Format));
-
-			REFERENCE_TIME DefaultPeriod, MinimumPeriod;
-			HR(IAudioClient_GetDevicePeriod(Client, &DefaultPeriod, &MinimumPeriod));
-
-			DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
-			HR(IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, Flags, DefaultPeriod, 0, Format, NULL));
-			HR(IAudioClient_GetService(Client, &IID_IAudioCaptureClient, (void**)&Capture->CaptureClient));
-
-			Capture->RecordClient = Client;
-			Capture->Format = Format;
-
-			Capture->StartPos = 0;
-			Capture->UseDeviceTimestamp = true;
-			Capture->CheckDeviceTimestamp = true;
+			IAudioClient_Release(Client);
+			return false;
 		}
+
+		FormatEx->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
+		FormatEx->Format.nChannels = 2;  // Force stereo to match system
+		FormatEx->Format.wBitsPerSample = 32;  // Force float32
+		FormatEx->Format.nSamplesPerSec = 48000;  // Force 48kHz
+		FormatEx->Format.nBlockAlign = (FormatEx->Format.nChannels * FormatEx->Format.wBitsPerSample) / 8;
+		FormatEx->Format.nAvgBytesPerSec = FormatEx->Format.nSamplesPerSec * FormatEx->Format.nBlockAlign;
+		FormatEx->Format.cbSize = sizeof(*FormatEx) - sizeof(FormatEx->Format);
+		FormatEx->Samples.wValidBitsPerSample = FormatEx->Format.wBitsPerSample;
+		FormatEx->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
+		FormatEx->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
+
+		DWORD Flags = AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY | AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
+		HRESULT InitResult = IAudioClient_Initialize(Client, AUDCLNT_SHAREMODE_SHARED, Flags, MF_UNITS_PER_SECOND, 0, &FormatEx->Format, NULL);
+		if (FAILED(InitResult))
+		{
+			CoTaskMemFree(FormatEx);
+			IAudioClient_Release(Client);
+			return false;
+		}
+
+		IAudioCaptureClient* CaptureClient = NULL;
+		HRESULT ServiceResult = IAudioClient_GetService(Client, &IID_IAudioCaptureClient, (void**)&CaptureClient);
+		if (FAILED(ServiceResult) || CaptureClient == NULL)
+		{
+			CoTaskMemFree(FormatEx);
+			IAudioClient_Release(Client);
+			return false;
+		}
+
+		Capture->PlayClient = NULL;
+		Capture->RecordClient = Client;
+		Capture->CaptureClient = CaptureClient;
+		Capture->Format = &FormatEx->Format;
+
+		Capture->StartPos = 0;
+		Capture->UseDeviceTimestamp = true;
+		Capture->CheckDeviceTimestamp = false;
 
 		Result = true;
-
-		IMMDevice_Release(Device);
-		IMMDeviceEnumerator_Release(Enumerator);
 	}
-
-	if (Result)
+	else
 	{
-		// it seems process local loopback device does not use any buffering, even when we asked for 1 second of buffer
-		// so we must implement our own ringbuffer to be able to dequeue incoming data as fast as possible
-		
-		DWORD BufferSizeIndex;
-		_BitScanReverse(&BufferSizeIndex, max(65535u, 2u * Capture->Format->nAvgBytesPerSec - 1u));
-		uint32_t BufferSize = 1 << (BufferSizeIndex + 1);
-		Assert(BufferSize % 65536 == 0);
-
-		// allocate ringbuffer for 1 second of data, rounded up to next pow2, at least 64KB
-		uint8_t* Placeholder1 = (uint8_t*)VirtualAlloc2(NULL, NULL, 2 * BufferSize, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
-		uint8_t* Placeholder2 = (uint8_t*)Placeholder1 + BufferSize;
-		Assert(Placeholder1);
-
-		BOOL Ok = VirtualFree(Placeholder1, BufferSize, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
-		Assert(Ok);
-
-		HANDLE Section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, 0, BufferSize, NULL);
-		Assert(Section);
-
-		void* View1 = MapViewOfFile3(Section, NULL, Placeholder1, 0, BufferSize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
-		Assert(View1);
-
-		void* View2 = MapViewOfFile3(Section, NULL, Placeholder2, 0, BufferSize, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
-		Assert(View2);
-
-		CloseHandle(Section);
-		VirtualFree(Placeholder1, 0, MEM_RELEASE);
-		VirtualFree(Placeholder2, 0, MEM_RELEASE);
-
-		Capture->Buffer = View1;
-		Capture->BufferSize = BufferSize;
-		atomic_init(&Capture->BufferRead, 0);
-		atomic_init(&Capture->BufferWrite, 0);
-		atomic_init(&Capture->OverflowCount, 0);
-		atomic_init(&Capture->NearOverflowCount, 0);
-		atomic_init(&Capture->MaxBufferedBytes, 0);
-
-		Capture->Stop = false;
-
-		Capture->Event = CreateEventW(NULL, FALSE, FALSE, NULL);
-		Assert(Capture->Event);
-
-		Capture->Thread = CreateThread(NULL, 0, &AudioCapture__Thread, Capture, 0, NULL);
-		Assert(Capture->Thread);
-
-		HR(IAudioClient_SetEventHandle(Capture->RecordClient, Capture->Event));
-		HR(IAudioClient_Start(Capture->RecordClient));
-
-		LARGE_INTEGER Start;
-		QueryPerformanceCounter(&Start);
-		Capture->StartQpc = Start.QuadPart;
-
-		LARGE_INTEGER Freq;
-		QueryPerformanceFrequency(&Freq);
-		Capture->Freq = Freq.QuadPart;
+		Result = AudioCapture__StartEndpointLoopback(Capture, NULL);
 	}
 
-	return Result;
+	if (!Result)
+	{
+		return false;
+	}
+
+	return AudioCapture__StartThread(Capture);
+}
+
+bool AudioCapture_StartEndpoint(AudioCapture* Capture, const WAVEFORMATEX* PreferredFormat)
+{
+	if (!AudioCapture__StartEndpointLoopback(Capture, PreferredFormat))
+	{
+		return false;
+	}
+	return AudioCapture__StartThread(Capture);
 }
 
 bool AudioCapture_StartMicrophone(AudioCapture* Capture, LPCWSTR DeviceId, const WAVEFORMATEX* PreferredFormat)
@@ -574,6 +819,7 @@ bool AudioCapture_StartMicrophone(AudioCapture* Capture, LPCWSTR DeviceId, const
 		atomic_init(&Capture->OverflowCount, 0);
 		atomic_init(&Capture->NearOverflowCount, 0);
 		atomic_init(&Capture->MaxBufferedBytes, 0);
+		atomic_init(&Capture->PeakLevel, 0);
 
 		Capture->Stop = false;
 
@@ -773,6 +1019,20 @@ uint32_t AudioCapture_GetBufferedBytes(AudioCapture* Capture)
 	uint32_t Read = atomic_load_explicit(&Capture->BufferRead, memory_order_relaxed);
 	uint32_t Write = atomic_load_explicit(&Capture->BufferWrite, memory_order_acquire);
 	return Write - Read;
+}
+
+float AudioCapture_GetPeakLevel(AudioCapture* Capture)
+{
+	if (Capture == NULL)
+	{
+		return 0.0f;
+	}
+	uint32_t Scaled = atomic_exchange_explicit(&Capture->PeakLevel, 0, memory_order_relaxed);
+	if (Scaled > 1000000)
+	{
+		Scaled = 1000000;
+	}
+	return (float)Scaled / 1000000.0f;
 }
 
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
