@@ -84,7 +84,8 @@ Built `camstudio-x64.exe` in `C:\DEV\wcap2-cloud` (`build.cmd x64`, no warnings)
 - CLI one-shot after the final build: `--mode monitor --duration 3 --audio off --minimize --output test-output\cli-regression.mp4` exited **0**, wrote a 170,921-byte MP4 and a manifest with `result: "ok"` (duration 3,017 ms). Cloud init is skipped in CLI mode; no summary was shown.
 - No changes to `main` (3.3.0), `release/3.4-beta`, PR #11, the 3.5 worktree, or the live camstudio.org website. `C:\DEV\wcap2` status clean.
 - Full C1–C7 desktop regression suite was not re-run in M2; M3 is the right point for the full matrix. The staging test user, allowlist row, sessions and audit entries were deleted after verification.
-- CI: GitHub Actions `build` workflow run [50491968501](https://github.com/iamnickthegeek/camstudio/actions/runs/50491968501) on branch `feat/cloud-upload` (commit `202c5b1`) passed both **x64** and **arm64**. The branch is on `origin/feat/cloud-upload`; no PR was opened and `release/3.4-beta`/PR #11 were not touched. Only the existing Node 20 deprecation annotations appeared.
+- CI: GitHub Actions `build` workflow run [50491968501](https://github.com/iamnickthegeek/camstudio/actions/runs/50491968501) on commit `202c5b1` passed both **x64** and **arm64**; after adding shutdown/worker-handle hardening (`3d0438a`), run [50556416663](https://github.com/iamnickthegeek/camstudio/actions/runs/50556416663) passed both again. The branch is on `origin/feat/cloud-upload`; no PR was opened and `release/3.4-beta`/PR #11 were not touched. Only the existing Node 20 deprecation annotations appeared.
+- Shutdown hardening: if a network call is still inside a worker at app exit, `Cloud__Shutdown` leaves the lock/socket state allocated and lets process exit reclaim it instead of deleting it under a live thread; completed worker handles are closed before the next upload.
 
 ## 3. Findings and items carried forward
 
