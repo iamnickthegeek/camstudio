@@ -54,6 +54,7 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define WM_CAMSTUDIO_TRAY_TITLE      (WM_USER+3)
 #define WM_CAMSTUDIO_COMMAND         (WM_USER+4)
 #define WM_CAMSTUDIO_PREFLIGHT_START (WM_USER+5)
+#define WM_CAMSTUDIO_CLOUD_STATE     (WM_USER+6)
 
 // Post-recording summary controls (C3). These are runtime dialog-template ids,
 // separate from the settings dialog ids in camstudio_config.h.
@@ -62,6 +63,7 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define ID_SUMMARY_FOLDER      2002
 #define ID_SUMMARY_COPY        2003
 #define ID_SUMMARY_DELETE      2004
+#define ID_SUMMARY_UPLOAD      2005
 
 // C5 diagnostic report completion window and folder-picker checkbox. The
 // report itself is a folder, created only by the explicit tray action.
@@ -350,6 +352,7 @@ static HWND gSummaryWindow;
 static WCHAR gSummaryText[2048];
 static WCHAR gSummaryPath[MAX_PATH];
 static WCHAR gSummaryManifestPath[MAX_PATH];
+static BOOL gCloudSummaryManifestWritten;
 
 // C2 recording HUD. The monitor is the one clear source of truth for the
 // recording's monitor, set by the monitor, window and region entry points.
@@ -474,6 +477,11 @@ static void CancelDelayedCapture(void);
 static BOOL TryGetLegacyConfigPath(LPCWSTR NewConfigPath, WCHAR* LegacyConfigPath, size_t LegacyConfigPathCount);
 static BOOL OutputUsesFragmentedContainer(void);
 static void Recording__CloseSummary(void);
+static void Cloud__Init(void);
+static void Cloud__Shutdown(void);
+static void Cloud__OpenFromSummary(HWND Window);
+static void Cloud__GetSummaryLine(WCHAR* Out, size_t Count);
+static void Cloud__RefreshSummaryWindow(HWND SummaryWindow);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static void AppendStopTrace(LPCWSTR Stage);
 #endif
@@ -2995,6 +3003,18 @@ static void Recording__BuildSummaryText(const RecordingResult* Result, BOOL Mani
 		(unsigned long long)Result->DroppedAudio,
 		Size,
 		ManifestLine);
+
+	WCHAR CloudLine[128];
+	Cloud__GetSummaryLine(CloudLine, _countof(CloudLine));
+	if (CloudLine[0])
+	{
+		size_t Used = wcslen(Text);
+		if (Used + 2 < Count)
+		{
+			Text[Used] = L'\n';
+			StrCpyNW(Text + Used + 1, CloudLine, (int)(Count - Used - 1));
+		}
+	}
 }
 
 static void Recording__DeleteFromSummary(HWND Window)
@@ -3129,6 +3149,7 @@ static void Recording__LayoutSummary(HWND Window)
 		ID_SUMMARY_OPEN,
 		ID_SUMMARY_FOLDER,
 		ID_SUMMARY_COPY,
+		ID_SUMMARY_UPLOAD,
 		ID_SUMMARY_DELETE,
 		IDCANCEL,
 	};
@@ -3218,6 +3239,9 @@ static INT_PTR CALLBACK RecordingSummaryDialogProc(HWND Window, UINT Message, WP
 				MessageBoxW(Window, L"Could not copy the path to the clipboard.", L"CamStudio", MB_ICONWARNING);
 			}
 			return TRUE;
+		case ID_SUMMARY_UPLOAD:
+			Cloud__OpenFromSummary(Window);
+			return TRUE;
 		case ID_SUMMARY_DELETE:
 			Recording__DeleteFromSummary(Window);
 			return TRUE;
@@ -3227,6 +3251,10 @@ static INT_PTR CALLBACK RecordingSummaryDialogProc(HWND Window, UINT Message, WP
 			return TRUE;
 		}
 		break;
+
+	case WM_CAMSTUDIO_CLOUD_STATE:
+		Cloud__RefreshSummaryWindow(Window);
+		return TRUE;
 
 	case WM_CLOSE:
 		DestroyWindow(Window);
@@ -3254,6 +3282,7 @@ static void Recording__CloseSummary(void)
 
 static void Recording__ShowSummary(const RecordingResult* Result, BOOL ManifestWritten)
 {
+	gCloudSummaryManifestWritten = ManifestWritten;
 	Recording__BuildSummaryText(Result, ManifestWritten, gSummaryText, _countof(gSummaryText));
 	StrCpyNW(gSummaryPath, Result->Path, _countof(gSummaryPath));
 	StrCpyNW(gSummaryManifestPath, Result->ManifestPath, _countof(gSummaryManifestPath));
@@ -3295,22 +3324,25 @@ static void Recording__ShowSummary(const RecordingResult* Result, BOOL ManifestW
 
 	int ItemCount = 0;
 	Ptr = Config__DoDialogItem(Ptr, "", ID_SUMMARY_TEXT, CONTROL_STATIC,
-		SS_LEFT | SS_NOPREFIX, 8, 8, 324, 108);
+		SS_LEFT | SS_NOPREFIX, 8, 8, 396, 108);
 	ItemCount++;
 	Ptr = Config__DoDialogItem(Ptr, "Open", ID_SUMMARY_OPEN, CONTROL_BUTTON,
-		WS_TABSTOP | BS_DEFPUSHBUTTON, 8, 126, 60, 14);
+		WS_TABSTOP | BS_DEFPUSHBUTTON, 8, 126, 58, 14);
 	ItemCount++;
 	Ptr = Config__DoDialogItem(Ptr, "Show in folder", ID_SUMMARY_FOLDER, CONTROL_BUTTON,
-		WS_TABSTOP | BS_PUSHBUTTON, 72, 126, 68, 14);
+		WS_TABSTOP | BS_PUSHBUTTON, 70, 126, 68, 14);
 	ItemCount++;
 	Ptr = Config__DoDialogItem(Ptr, "Copy path", ID_SUMMARY_COPY, CONTROL_BUTTON,
-		WS_TABSTOP | BS_PUSHBUTTON, 144, 126, 60, 14);
+		WS_TABSTOP | BS_PUSHBUTTON, 142, 126, 58, 14);
+	ItemCount++;
+	Ptr = Config__DoDialogItem(Ptr, "Upload...", ID_SUMMARY_UPLOAD, CONTROL_BUTTON,
+		WS_TABSTOP | BS_PUSHBUTTON, 204, 126, 64, 14);
 	ItemCount++;
 	Ptr = Config__DoDialogItem(Ptr, "Delete", ID_SUMMARY_DELETE, CONTROL_BUTTON,
-		WS_TABSTOP | BS_PUSHBUTTON, 208, 126, 56, 14);
+		WS_TABSTOP | BS_PUSHBUTTON, 272, 126, 56, 14);
 	ItemCount++;
 	Ptr = Config__DoDialogItem(Ptr, "Close", IDCANCEL, CONTROL_BUTTON,
-		WS_TABSTOP | BS_PUSHBUTTON, 268, 126, 64, 14);
+		WS_TABSTOP | BS_PUSHBUTTON, 332, 126, 60, 14);
 	ItemCount++;
 
 	*Dialog = (DLGTEMPLATE)
@@ -3318,7 +3350,7 @@ static void Recording__ShowSummary(const RecordingResult* Result, BOOL ManifestW
 		.style = DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU,
 		.dwExtendedStyle = WS_EX_APPWINDOW,
 		.cdit = ItemCount,
-		.cx = 340,
+		.cx = 412,
 		.cy = 148,
 	};
 
@@ -9586,6 +9618,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		}
 		DeleteCriticalSection(&gAudioEncodeLock);
 		DeleteCriticalSection(&gVideoEncodeLock);
+		Cloud__Shutdown();
 		RemoveTrayIcon(Window);
 		PostQuitMessage(0);
 		return 0;
@@ -11186,6 +11219,8 @@ static void RecoverStaleRecordings(void)
 	MessageBoxW(NULL, Text, L"Recovered Recordings", MB_ICONINFORMATION | MB_SETFOREGROUND);
 }
 
+#include "camstudio_cloud.h"
+
 #ifndef NDEBUG
 int WinMain(HINSTANCE instance, HINSTANCE previous, LPSTR cmdline, int cmdshow)
 #else
@@ -11352,6 +11387,10 @@ void WinMainCRTStartup()
 	if (!gWindow)
 	{
 		ExitProcess(0);
+	}
+	if (!gCliOneShot)
+	{
+		Cloud__Init();
 	}
 	if (!gCliOneShot && !EnableHotKeys())
 	{
