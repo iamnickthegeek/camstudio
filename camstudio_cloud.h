@@ -1324,6 +1324,12 @@ static void Cloud__StartUploadFromControls(HWND Dialog)
 	gCloudVideoId[0] = 0;
 	LeaveCriticalSection(&gCloudLock);
 
+	if (gCloudWorkerThread)
+	{
+		WaitForSingleObject(gCloudWorkerThread, 0);
+		CloseHandle(gCloudWorkerThread);
+		gCloudWorkerThread = NULL;
+	}
 	InterlockedExchange(&gCloudCancelRequested, 0);
 	InterlockedExchange(&gCloudWorkerRunning, 1);
 	Cloud__NotifySummary();
@@ -1742,12 +1748,23 @@ static void Cloud__Shutdown(void)
 	if (!gCloudLockReady) return;
 	InterlockedExchange(&gCloudSignInCancel, 1);
 	InterlockedExchange(&gCloudCancelRequested, 1);
+	BOOL WorkersStopped = TRUE;
+	if (gCloudSignInThread)
+	{
+		if (WaitForSingleObject(gCloudSignInThread, 1000) == WAIT_TIMEOUT) WorkersStopped = FALSE;
+		CloseHandle(gCloudSignInThread);
+		gCloudSignInThread = NULL;
+	}
 	if (gCloudWorkerThread)
 	{
-		WaitForSingleObject(gCloudWorkerThread, 2000);
+		if (WaitForSingleObject(gCloudWorkerThread, 2000) == WAIT_TIMEOUT) WorkersStopped = FALSE;
 		CloseHandle(gCloudWorkerThread);
 		gCloudWorkerThread = NULL;
 	}
+	// If a network call is still inside a worker, leave the lock/Winsock state
+	// allocated and let process exit reclaim it. Deleting it under a live thread
+	// would crash during shutdown.
+	if (!WorkersStopped) return;
 	if (gCloudWsaReady)
 	{
 		WSACleanup();
