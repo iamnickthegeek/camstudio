@@ -1,7 +1,7 @@
 # M2 Private Vertical Slice — Validation Report
 
 **Date:** 19 December 2026
-**Status:** Code complete and verified on local + staging; waiting on Nick's beta admin email to enable real sign-in on `share.camstudio.org` staging.
+**Status:** Code complete and verified on local + staging; CI x64 + arm64 passed on the pushed `feat/cloud-upload` branch. Waiting on Nick's beta admin email to enable real sign-in on `share.camstudio.org` staging.
 **Cloud staging:** `https://camstudio-cloud-staging.holy-tree-3583.workers.dev`
 **Desktop branch/worktree:** `feat/cloud-upload` in `C:\DEV\wcap2-cloud` (based on `release/3.4-beta` commit `6a8009b`; no version bump)
 
@@ -84,6 +84,7 @@ Built `camstudio-x64.exe` in `C:\DEV\wcap2-cloud` (`build.cmd x64`, no warnings)
 - CLI one-shot after the final build: `--mode monitor --duration 3 --audio off --minimize --output test-output\cli-regression.mp4` exited **0**, wrote a 170,921-byte MP4 and a manifest with `result: "ok"` (duration 3,017 ms). Cloud init is skipped in CLI mode; no summary was shown.
 - No changes to `main` (3.3.0), `release/3.4-beta`, PR #11, the 3.5 worktree, or the live camstudio.org website. `C:\DEV\wcap2` status clean.
 - Full C1–C7 desktop regression suite was not re-run in M2; M3 is the right point for the full matrix. The staging test user, allowlist row, sessions and audit entries were deleted after verification.
+- CI: GitHub Actions `build` workflow run [50491968501](https://github.com/iamnickthegeek/camstudio/actions/runs/50491968501) on branch `feat/cloud-upload` (commit `202c5b1`) passed both **x64** and **arm64**. The branch is on `origin/feat/cloud-upload`; no PR was opened and `release/3.4-beta`/PR #11 were not touched. Only the existing Node 20 deprecation annotations appeared.
 
 ## 3. Findings and items carried forward
 
