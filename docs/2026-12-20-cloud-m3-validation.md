@@ -91,4 +91,4 @@ All new desktop behaviour is in `camstudio_cloud.h` with small hooks in `camstud
 
 ## 4. CI
 
-GitHub Actions `build.yml` on `feat/cloud-upload` (x64 + arm64) run recorded in the follow-up commit / final message.
+GitHub Actions `build.yml` on `feat/cloud-upload` (x64 + arm64) passed: **run [50593975549](https://github.com/iamnickthegeek/camstudio/actions/runs/50593975549)** on commit `b2c3f90`. Only the existing Node 20 deprecation annotations appeared. No PR was opened; `release/3.4-beta`/PR #11 and all protected state were untouched.
