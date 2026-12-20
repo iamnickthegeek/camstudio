@@ -55,6 +55,7 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define WM_CAMSTUDIO_COMMAND         (WM_USER+4)
 #define WM_CAMSTUDIO_PREFLIGHT_START (WM_USER+5)
 #define WM_CAMSTUDIO_CLOUD_STATE     (WM_USER+6)
+#define WM_CAMSTUDIO_CLOUD_PROMPT    (WM_USER+7)
 
 // Post-recording summary controls (C3). These are runtime dialog-template ids,
 // separate from the settings dialog ids in camstudio_config.h.
@@ -97,6 +98,7 @@ __declspec(dllexport) DWORD NvOptimusEnablement = 1;
 #define CMD_DONATE   4
 #define CMD_PREFLIGHT 5
 #define CMD_CREATE_REPORT 6
+#define CMD_CLOUD_UPLOAD 7
 
 // C1 pre-flight panel. The panel is idle-time only: its audio preview devices
 // are opened while it is visible and closed before any recording starts.
@@ -480,8 +482,16 @@ static void Recording__CloseSummary(void);
 static void Cloud__Init(void);
 static void Cloud__Shutdown(void);
 static void Cloud__OpenFromSummary(HWND Window);
+static void Cloud__OpenFromTray(HWND Window);
 static void Cloud__GetSummaryLine(WCHAR* Out, size_t Count);
 static void Cloud__RefreshSummaryWindow(HWND SummaryWindow);
+static void Cloud__SetLatestRecording(const RecordingResult* Result);
+static BOOL Cloud__HandleClose(HWND Window);
+static void Cloud__OnQueryEndSession(void);
+static void Cloud__OnEndSession(void);
+static void Cloud__HandleResumePrompt(HWND Window);
+static BOOL Cloud__TrayMenuEnabled(void);
+static void Cloud__GetTraySuffix(WCHAR* Out, size_t Count);
 #if CAMSTUDIO_ENABLE_CAPTURE_DIAGNOSTICS
 static void AppendStopTrace(LPCWSTR Stage);
 #endif
@@ -681,7 +691,9 @@ static void Tray__TooltipText(WCHAR* Out, size_t Count)
 	}
 	if (!gRecording)
 	{
-		_snwprintf_s(Out, Count, _TRUNCATE, L"CamStudio - Ready");
+		WCHAR CloudSuffix[64] = { 0 };
+		Cloud__GetTraySuffix(CloudSuffix, _countof(CloudSuffix));
+		_snwprintf_s(Out, Count, _TRUNCATE, L"CamStudio - Ready%ls", CloudSuffix);
 		return;
 	}
 
@@ -7047,6 +7059,10 @@ static void StopRecording(void)
 		{
 			Recording__WarnManifestFailure(&gRecordingResult);
 		}
+		if (!gCliOneShot && !StoppedEarly)
+		{
+			Cloud__SetLatestRecording(&gRecordingResult);
+		}
 		// Interactive normal saves only. A CLI one-shot gets the manifest and
 		// exits; an app shutdown or an early stop keeps the existing warnings.
 		if (!gCliOneShot && !gAppClosing && !StoppedEarly)
@@ -9580,6 +9596,7 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		// quit and let process exit reclaim everything.
 		if (gStopUnsafeToJoinWorkers)
 		{
+			Cloud__Shutdown();
 			RemoveTrayIcon(Window);
 			PostQuitMessage(0);
 			return 0;
@@ -9631,7 +9648,30 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			CaptureRegionDone();
 			return 0;
 		}
+		if (Cloud__HandleClose(Window))
+		{
+			return 0;
+		}
 		DestroyWindow(Window);
+		return 0;
+	}
+	else if (Message == WM_CAMSTUDIO_CLOUD_PROMPT)
+	{
+		Cloud__HandleResumePrompt(Window);
+		return 0;
+	}
+	else if (Message == WM_QUERYENDSESSION)
+	{
+		Cloud__OnQueryEndSession();
+		return TRUE;
+	}
+	else if (Message == WM_ENDSESSION)
+	{
+		if (WParam)
+		{
+			Cloud__OnEndSession();
+			DestroyWindow(Window);
+		}
 		return 0;
 	}
 	else if (Message == WM_ACTIVATEAPP)
@@ -9972,6 +10012,11 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 		}
 		return TRUE;
 	}
+	else if (Message == WM_CAMSTUDIO_CLOUD_STATE)
+	{
+		Tray__RefreshStatus();
+		return 0;
+	}
 	else if (Message == WM_CAMSTUDIO_COMMAND)
 	{
 		if (LOWORD(LParam) == WM_RBUTTONUP)
@@ -9980,6 +10025,9 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			Assert(Menu);
 
 			AppendMenuW(Menu, MF_STRING, CMD_CAMSTUDIO, CAMSTUDIO_TITLE);
+			AppendMenuW(Menu, MF_SEPARATOR, 0, NULL);
+			BOOL CloudUploadEnabled = !gRecording && !gCliOneShot && !gAppClosing && Cloud__TrayMenuEnabled();
+			AppendMenuW(Menu, MF_STRING | (CloudUploadEnabled ? 0 : MF_DISABLED), CMD_CLOUD_UPLOAD, L"Upload latest recording...");
 			AppendMenuW(Menu, MF_SEPARATOR, 0, NULL);
 			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_PREFLIGHT, L"Pre-flight check...");
 			AppendMenuW(Menu, MF_STRING | (gRecording ? MF_DISABLED : 0), CMD_CREATE_REPORT, L"Create diagnostic report...");
@@ -9998,7 +10046,17 @@ static LRESULT CALLBACK WindowProc(HWND Window, UINT Message, WPARAM WParam, LPA
 			}
 			else if (Command == CMD_QUIT)
 			{
-				DestroyWindow(Window);
+				if (!Cloud__HandleClose(Window))
+				{
+					DestroyWindow(Window);
+				}
+			}
+			else if (Command == CMD_CLOUD_UPLOAD)
+			{
+				if (!gRecording && !gCliOneShot && !gAppClosing)
+				{
+					Cloud__OpenFromTray(Window);
+				}
 			}
 			else if (Command == CMD_PREFLIGHT)
 			{
