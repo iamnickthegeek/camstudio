@@ -15,7 +15,7 @@
 #pragma comment(lib, "ws2_32")
 
 #ifndef CAMSTUDIO_CLOUD_ORIGIN
-#define CAMSTUDIO_CLOUD_ORIGIN L"https://camstudio-cloud-staging.holy-tree-3583.workers.dev"
+#define CAMSTUDIO_CLOUD_ORIGIN L"https://share.camstudio.org"
 #endif
 
 #define CLOUD_PART_SIZE        (16u * 1024u * 1024u)
